@@ -874,7 +874,7 @@ function renderSettings() {
       <small class="hint" style="display:block;margin-top:8px;color:var(--muted)">新しいiPhoneでは、「バックアップを読み込む」→ iCloud Drive の保存したファイルを選ぶと元に戻せます。</small>
     </section>
 
-    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v4</p>
+    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v5</p>
   `;
 }
 

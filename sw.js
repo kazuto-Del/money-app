@@ -1,6 +1,6 @@
 // オフラインでも開けるように、アプリのファイルをスマホに保存しておく仕組み
 // アプリを更新したら VERSION の数字を上げる（古い保存分が入れ替わる）
-const VERSION = 'v4';
+const VERSION = 'v5';
 const CACHE = `zaisan-${VERSION}`;
 const FILES = [
   './',
@@ -20,8 +20,14 @@ const FILES = [
   './icons/icon-512.png',
 ];
 
+// ブラウザの一時保存（GitHub Pages は最大10分）を使わず、必ず最新を取りにいく
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(
+    caches
+      .open(CACHE)
+      .then((c) => c.addAll(FILES.map((f) => new Request(f, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (e) => {
@@ -34,10 +40,11 @@ self.addEventListener('activate', (e) => {
 });
 
 // まずネットから取りにいき、つながらなければ保存しておいたものを使う（更新がすぐ反映される）
+// cache: 'no-cache' は「変わっていないか毎回サーバーに確認する」。変わっていなければ中身は送られないので軽い
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || new URL(e.request.url).origin !== location.origin) return;
   e.respondWith(
-    fetch(e.request)
+    fetch(e.request, { cache: 'no-cache' })
       .then((res) => {
         if (res.ok) {
           const copy = res.clone();
