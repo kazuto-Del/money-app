@@ -120,6 +120,17 @@ function needAccount() {
   return true;
 }
 
+// ---------- 予算のお知らせ ----------
+const spentFor = (categoryId, date) => (categoryId ? L.categorySpent(state, categoryId, L.monthOf(date)) : 0);
+
+// 記録の前後で予算の 8 割・10 割をまたいだら、お知らせの文を返す
+function budgetNotice(categoryId, date, before) {
+  if (!categoryId) return null;
+  const c = L.budgetCrossing(state, categoryId, before, spentFor(categoryId, date));
+  if (!c) return null;
+  return c.level === 'over' ? `⚠️ ${c.name}の予算を ${L.fmtYen(c.amount)} 超えました` : `${c.name}の予算の8割を使いました（残り ${L.fmtYen(c.amount)}）`;
+}
+
 // ---------- 入金・支出・振替の入力 ----------
 // prefill: レシートから読み取った値 { amount, date, candidates }
 function openEntryModal(tx = null, presetType = 'expense', presetAccountId = null, prefill = null) {
@@ -209,6 +220,7 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
       const payWith = String(fd.get('payWith') || '');
       if (t === 'expense' && payWith.startsWith('card:')) {
         const categoryId = fd.get('expenseCat') || null;
+        const before = spentFor(categoryId, date);
         let res;
         await commit(() => {
           res = L.addCardPurchase(state, { cardId: payWith.slice(5), amount: amt.value, date, memo, categoryId }, today(), newId);
@@ -216,7 +228,10 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
           state.meta.lastPayWith = payWith;
           if (categoryId) state.meta.lastExpenseCat = categoryId;
         });
-        toast(res?.added ? `${res.payment.name}に足しました` : 'カード払いを記録しました（請求額は入力済みなので足していません）');
+        toast(
+          budgetNotice(categoryId, date, before) ??
+            (res?.added ? `${res.payment.name}に足しました` : 'カード払いを記録しました（請求額は入力済みなので足していません）')
+        );
         return;
       }
       const rec = { id: tx?.id ?? newId(), type: t, amount: amt.value, date, memo };
@@ -231,6 +246,7 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
         rec.categoryId = fd.get(t === 'expense' ? 'expenseCat' : 'incomeCat') || null;
         if (t !== 'expense') delete rec.paymentId;
       }
+      const before = t === 'expense' ? spentFor(rec.categoryId, date) : 0;
       await commit(() => {
         if (tx) {
           // 支払い記録を支出以外に変えたら、予定を未払いに戻す
@@ -247,7 +263,8 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
           state.meta.lastPayWith = rec.accountId;
           if (rec.categoryId) state.meta.lastExpenseCat = rec.categoryId;
         }
-      }, tx ? '更新しました' : `${TYPE_LABEL[t]}を記録しました`);
+      });
+      toast((t === 'expense' && budgetNotice(rec.categoryId, date, before)) || (tx ? '更新しました' : `${TYPE_LABEL[t]}を記録しました`));
     },
     onDelete: tx
       ? async () => {
@@ -713,6 +730,8 @@ function renderHome() {
       </div>
     </section>
 
+    ${renderHomeBudget()}
+
     <section class="card chart">
       <h2>資産の推移
         <span class="seg" style="width:170px">
@@ -782,6 +801,91 @@ function renderHistory() {
   `;
 }
 
+// ---------- 予算の表示 ----------
+const LEVEL_CLASS = { ok: '', warn: 'warn', over: 'over' };
+
+function budgetBar(spent, budget, level) {
+  const pct = Math.min(100, budget ? (spent / budget) * 100 : 0);
+  return `<div class="bar ${LEVEL_CLASS[level]}" role="img" aria-label="${Math.round((spent / budget) * 100)}%"><div style="width:${pct}%"></div></div>`;
+}
+
+function remainingText(i) {
+  return i.remaining >= 0 ? `残り ${L.fmtYen(i.remaining)}` : `<b class="over-text">${L.fmtYen(-i.remaining)} オーバー</b>`;
+}
+
+// まとめ画面の予算（カテゴリごとのバー）
+function renderBudgetCard(month) {
+  const u = L.budgetUsage(state, month);
+  if (!u.items.length) {
+    return `<div class="card"><h2>予算 <button class="btn small" data-act="budgets">予算を決める</button></h2>
+      <div class="empty" style="padding:6px 0">カテゴリごとに毎月の予算を決めると、ここに残りが表示されます</div></div>`;
+  }
+  return `<div class="card">
+    <h2>予算 <button class="btn small" data-act="budgets">予算を変える</button></h2>
+    <div class="budget-total">
+      <div><b>${L.fmtYen(u.total.spent)}</b> / ${L.fmtYen(u.total.budget)}</div>
+      <div class="meta">${remainingText(u.total)}</div>
+    </div>
+    ${budgetBar(u.total.spent, u.total.budget, u.total.level)}
+    <ul class="list budget-list">${u.items
+      .map(
+        (i) => `<li><div class="grow">
+          <div class="budget-row"><span class="title">${esc(i.name)}</span><span class="meta">${L.fmtYen(i.spent)} / ${L.fmtYen(i.budget)}</span></div>
+          ${budgetBar(i.spent, i.budget, i.level)}
+          <div class="meta">${remainingText(i)}</div>
+        </div></li>`
+      )
+      .join('')}</ul>
+    <small class="hint" style="display:block;color:var(--muted)">カードで払った分も、選んだカテゴリの予算に数えます。カードの請求の引き落としは数えません。</small>
+  </div>`;
+}
+
+// ホームの予算（残りの合計と、8割を超えたカテゴリだけ）
+function renderHomeBudget() {
+  const u = L.budgetUsage(state, L.monthOf(today()));
+  if (!u.items.length) return '';
+  const alerts = u.items.filter((i) => i.level !== 'ok');
+  return `<section class="card tap-card" data-route-to="summary">
+    <h2>今月の予算 <span class="meta">まとめを見る ›</span></h2>
+    <div class="budget-total">
+      <div class="${u.total.remaining < 0 ? 'over-text' : ''}"><b>${u.total.remaining >= 0 ? `残り ${L.fmtYen(u.total.remaining)}` : `${L.fmtYen(-u.total.remaining)} オーバー`}</b></div>
+      <div class="meta">${L.fmtYen(u.total.spent)} / ${L.fmtYen(u.total.budget)}</div>
+    </div>
+    ${budgetBar(u.total.spent, u.total.budget, u.total.level)}
+    ${
+      alerts.length
+        ? `<ul class="list budget-list">${alerts
+            .map((i) => `<li><span class="badge ${i.level === 'over' ? 'danger' : 'warn'}">${i.level === 'over' ? '超過' : '8割'}</span><div class="grow"><span class="title">${esc(i.name)}</span></div><span class="meta">${remainingText(i)}</span></li>`)
+            .join('')}</ul>`
+        : ''
+    }
+  </section>`;
+}
+
+function openBudgetModal() {
+  const cardCat = L.findCategoryByName(state, 'カード支払い')?.id;
+  const cats = state.categories.filter((c) => c.kind === 'expense' && c.id !== cardCat);
+  const b = state.budgets || {};
+  openModal({
+    title: '毎月の予算',
+    body: `
+      <small class="hint">カテゴリごとに毎月の予算を入れてください。空欄のカテゴリは予算なしになります。毎月同じ額が使われ、余っても翌月には繰り越しません。</small>
+      ${cats.map((c) => field(c.name, amountInput(`b_${c.id}`, b[c.id] ? String(b[c.id]) : '', '予算なし'))).join('')}
+    `,
+    async onSubmit(fd) {
+      const next = {};
+      for (const c of cats) {
+        const raw = String(fd.get(`b_${c.id}`) || '').trim();
+        if (!raw) continue;
+        const n = L.parseAmount(raw);
+        if (n === null || n < 0) return `「${c.name}」の予算を数字で入力してください`;
+        if (n > 0) next[c.id] = n;
+      }
+      await commit(() => (state.budgets = next), '予算を保存しました');
+    },
+  });
+}
+
 // ---------- 画面: 今月のまとめ ----------
 function renderSummary() {
   const m = ui.summaryMonth;
@@ -801,6 +905,7 @@ function renderSummary() {
       </div>
       <small class="hint" style="display:block;margin-top:8px;color:var(--muted)">振替と最初の残高・残高の修正は含みません</small>
     </div>
+    ${renderBudgetCard(m)}
     <div class="card">
       <h2>カテゴリ別の支出</h2>
       ${
@@ -851,6 +956,17 @@ function renderSettings() {
     </section>
 
     <section class="card">
+      <h2>予算 <button class="btn small" data-act="budgets">${Object.keys(state.budgets || {}).length ? '変える' : '決める'}</button></h2>
+      ${(() => {
+        const u = L.budgetUsage(state, L.monthOf(today()));
+        return u.items.length
+          ? `<ul class="list">${u.items.map((i) => `<li class="tap" data-act="budgets"><div class="grow"><div class="title">${esc(i.name)}</div></div><span class="amt">${L.fmtYen(i.budget)}</span></li>`).join('')}
+             <li><div class="grow"><div class="title">合計</div></div><span class="amt">${L.fmtYen(u.total.budget)}</span></li></ul>`
+          : '<div class="empty">食費などのカテゴリごとに、毎月の予算を決められます</div>';
+      })()}
+    </section>
+
+    <section class="card">
       <h2>カテゴリ</h2>
       <div class="meta" style="color:var(--muted);font-size:13px">支出</div>
       <div class="row-btns">${cats('expense')}<button class="btn small" data-act="add-cat-expense">＋</button></div>
@@ -874,7 +990,7 @@ function renderSettings() {
       <small class="hint" style="display:block;margin-top:8px;color:var(--muted)">新しいiPhoneでは、「バックアップを読み込む」→ iCloud Drive の保存したファイルを選ぶと元に戻せます。</small>
     </section>
 
-    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v5</p>
+    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v6</p>
   `;
 }
 
@@ -924,7 +1040,7 @@ async function importBackup(file) {
     if (err) return alert(`このファイルは読み込めません：${err}`);
     if (!confirm(`今のデータを、このバックアップ（記録 ${s.transactions.length} 件）で置き換えます。よろしいですか？`)) return;
     await commit(() => {
-      state = { ...L.defaultState(newId), ...s, meta: s.meta ?? {} };
+      state = { ...L.defaultState(newId), ...s, budgets: s.budgets ?? {}, meta: s.meta ?? {} };
       L.generateRecurring(state, today(), newId);
     }, 'バックアップを読み込みました');
   } catch (e) {
@@ -953,10 +1069,13 @@ function bindEvents() {
   window.addEventListener('hashchange', onRoute);
 
   $('#view').addEventListener('click', async (e) => {
-    const el = e.target.closest('[data-act],[data-account],[data-edit-account],[data-payment],[data-pay],[data-range],[data-tx],[data-month],[data-card],[data-recurring],[data-category]');
+    const el = e.target.closest('[data-act],[data-account],[data-edit-account],[data-payment],[data-pay],[data-range],[data-tx],[data-month],[data-card],[data-recurring],[data-category],[data-route-to]');
     if (!el) return;
     const d = el.dataset;
-    if (d.act) {
+    if (d.routeTo) {
+      ui.summaryMonth = L.monthOf(today());
+      location.hash = `#${d.routeTo}`;
+    } else if (d.act) {
       ({
         'add-account': () => openAccountModal(),
         receipt: () => startReceipt(),
@@ -966,6 +1085,7 @@ function bindEvents() {
         'add-recurring': () => openRecurringModal(),
         'add-cat-expense': () => openCategoryModal(null, 'expense'),
         'add-cat-income': () => openCategoryModal(null, 'income'),
+        budgets: () => openBudgetModal(),
         export: () => exportBackup(),
       })[d.act]?.();
     } else if (d.account) openAccountDetail(state.accounts.find((a) => a.id === d.account));
@@ -1017,6 +1137,7 @@ async function init() {
       saveFailed = true;
     }
   }
+  state.budgets ||= {}; // 予算機能より前に作ったデータ
   if (L.generateRecurring(state, today(), newId)) await saveState(state).catch(() => (saveFailed = true));
   bindEvents();
   onRoute();

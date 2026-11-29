@@ -228,6 +228,50 @@ test('バックアップの確認', () => {
   eq(typeof L.validateState({ accounts: [] }), 'string');
 });
 
+// ---------- 予算 ----------
+test('予算：口座からの支出とカード払いを数え、カードの請求の引き落としは数えない', () => {
+  const s = setup();
+  s.cards.push({ id: 'c1', name: 'カード', accountId: 'bank', dueDay: 27, closingDay: 31, payOffset: 1 });
+  const food = L.findCategoryByName(s, '食費').id;
+  const cardPay = L.findCategoryByName(s, 'カード支払い').id;
+  s.budgets = { [food]: 30000, [cardPay]: 99999 };
+  s.transactions.push({ id: 'e1', type: 'expense', amount: 10000, accountId: 'bank', date: '2026-11-05', categoryId: food });
+  s.transactions.push({ id: 'e2', type: 'expense', amount: 9999, accountId: 'bank', date: '2026-10-05', categoryId: food }); // 先月
+  L.addCardPurchase(s, { cardId: 'c1', amount: 15000, date: '2026-11-10', categoryId: food }, '2026-11-10', id);
+  const bill = L.addCardPurchase(s, { cardId: 'c1', amount: 1, date: '2026-10-10', categoryId: null }, '2026-10-10', id).payment;
+  L.payPayment(s, bill.id, '2026-11-27', id); // カード支払いカテゴリの引き落とし
+  const u = L.budgetUsage(s, '2026-11');
+  const f = u.items.find((i) => i.name === '食費');
+  eq([f.spent, f.remaining, f.level], [25000, 5000, 'warn']);
+  eq(u.items.find((i) => i.name === 'カード支払い').spent, 0, '請求の引き落としは数えない');
+});
+
+test('予算：8割で warn、超えたら over', () => {
+  eq(L.budgetLevel(7999, 10000), 'ok');
+  eq(L.budgetLevel(8000, 10000), 'warn');
+  eq(L.budgetLevel(10000, 10000), 'warn');
+  eq(L.budgetLevel(10001, 10000), 'over');
+});
+
+test('予算：予算を決めていないカテゴリは出さない', () => {
+  const s = setup();
+  s.transactions.push({ id: 'e1', type: 'expense', amount: 500, accountId: 'bank', date: '2026-11-05', categoryId: L.findCategoryByName(s, '娯楽').id });
+  const u = L.budgetUsage(s, '2026-11');
+  eq([u.items.length, u.total.budget], [0, 0]);
+});
+
+test('予算：8割・10割をまたいだときだけ知らせる', () => {
+  const s = setup();
+  const food = L.findCategoryByName(s, '食費').id;
+  s.budgets = { [food]: 10000 };
+  eq(L.budgetCrossing(s, food, 7000, 8500), { level: 'warn', name: '食費', amount: 1500 });
+  eq(L.budgetCrossing(s, food, 8500, 9000), null, 'もう8割を超えている');
+  eq(L.budgetCrossing(s, food, 9000, 11200), { level: 'over', name: '食費', amount: 1200 });
+  eq(L.budgetCrossing(s, food, 11200, 12000), null, 'もう超えている');
+  eq(L.budgetCrossing(s, food, 7000, 12000), { level: 'over', name: '食費', amount: 2000 }, '一気に超えたら超過を知らせる');
+  eq(L.budgetCrossing(s, L.findCategoryByName(s, '娯楽').id, 0, 99999), null, '予算なし');
+});
+
 // ---------- カード払い ----------
 const card = { id: 'c1', name: '楽天カード', accountId: 'bank', dueDay: 27, closingDay: 31, payOffset: 1 };
 

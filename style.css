@@ -287,6 +287,23 @@ body {
 .stats small { display: block; color: var(--muted); font-size: 12px; }
 .stats b { font-variant-numeric: tabular-nums; font-size: 15px; }
 
+/* ---- 予算 ---- */
+:root { --warn: #b45309; --warn-bg: #fdf0dc; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { --warn: #fbbf24; --warn-bg: #3a2e14; } }
+:root[data-theme="dark"] { --warn: #fbbf24; --warn-bg: #3a2e14; }
+.bar { height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; margin: 4px 0 2px; }
+.bar > div { height: 100%; background: var(--primary); border-radius: 999px; }
+.bar.warn > div { background: var(--warn); }
+.bar.over > div { background: var(--danger); }
+.budget-total { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.budget-total b { font-size: 18px; font-variant-numeric: tabular-nums; }
+.budget-list { margin-top: 6px; }
+.budget-row { display: flex; justify-content: space-between; gap: 8px; }
+.over-text { color: var(--danger); }
+.badge.warn { background: var(--warn-bg); color: var(--warn); }
+.tap-card { cursor: pointer; }
+.tap-card:active { opacity: 0.7; }
+
 /* ---- バックアップ ---- */
 .steps { margin: 0 0 8px; padding-left: 1.4em; font-size: 14px; }
 .steps li { margin: 2px 0; }

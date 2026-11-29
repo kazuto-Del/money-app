@@ -88,6 +88,7 @@ export function defaultState(newId) {
     cards: [],
     recurring: [],
     payments: [],
+    budgets: {},
     meta: {},
   };
 }
@@ -434,6 +435,59 @@ export function monthSummary(state, month) {
   return { income, expense, byCategory };
 }
 
+// ---------- 月の予算 ----------
+// state.budgets = { [カテゴリID]: 毎月の予算額 }
+export const BUDGET_WARN_RATIO = 0.8;
+
+// カードの請求の引き落とし（予算には数えない。カードで使った分は買ったときに数えるので二重になる）
+function isCardBillPayment(state, tx) {
+  if (!tx.paymentId) return false;
+  return !!state.payments.find((p) => p.id === tx.paymentId)?.cardId;
+}
+
+// そのカテゴリで、その月に使った額（口座からの支出 + カード払い）
+export function categorySpent(state, categoryId, month) {
+  let sum = 0;
+  for (const tx of state.transactions) {
+    if (tx.categoryId !== categoryId || monthOf(tx.date) !== month) continue;
+    if (tx.type === 'card' || (tx.type === 'expense' && !isCardBillPayment(state, tx))) sum += tx.amount;
+  }
+  return sum;
+}
+
+export function budgetLevel(spent, budget) {
+  if (spent > budget) return 'over';
+  if (spent >= budget * BUDGET_WARN_RATIO) return 'warn';
+  return 'ok';
+}
+
+// 予算を決めたカテゴリごとの使い具合と、その合計
+export function budgetUsage(state, month) {
+  const budgets = state.budgets || {};
+  const items = state.categories
+    .filter((c) => c.kind === 'expense' && budgets[c.id] > 0)
+    .map((c) => {
+      const budget = budgets[c.id];
+      const spent = categorySpent(state, c.id, month);
+      return { categoryId: c.id, name: c.name, budget, spent, remaining: budget - spent, level: budgetLevel(spent, budget) };
+    });
+  const budget = items.reduce((s, i) => s + i.budget, 0);
+  const spent = items.reduce((s, i) => s + i.spent, 0);
+  return { items, total: { budget, spent, remaining: budget - spent, level: items.length ? budgetLevel(spent, budget) : 'ok' } };
+}
+
+// 記録の前後で、予算の 80% や 100% を超えたかを調べる（お知らせ用）
+// before: 記録する前に使っていた額、after: 記録したあとの額
+export function budgetCrossing(state, categoryId, before, after) {
+  const budget = state.budgets?.[categoryId];
+  if (!budget || after <= before) return null;
+  const name = state.categories.find((c) => c.id === categoryId)?.name ?? '';
+  if (before <= budget && after > budget) return { level: 'over', name, amount: after - budget };
+  const warnAt = budget * BUDGET_WARN_RATIO;
+  if (before < warnAt && after >= warnAt && after <= budget) return { level: 'warn', name, amount: budget - after };
+  return null;
+}
+
 // ---------- バックアップ読み込みの確認 ----------
 export function validateState(s) {
   if (!s || typeof s !== 'object') return '中身が読み取れません';
@@ -444,5 +498,6 @@ export function validateState(s) {
     if (typeof tx.amount !== 'number' || !Number.isInteger(tx.amount)) return '金額が正しくない記録があります';
     if (typeof tx.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(tx.date)) return '日付が正しくない記録があります';
   }
+  if (s.budgets != null && (typeof s.budgets !== 'object' || Array.isArray(s.budgets))) return '予算の形が正しくありません';
   return null;
 }
