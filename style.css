@@ -287,6 +287,12 @@ body {
 .stats small { display: block; color: var(--muted); font-size: 12px; }
 .stats b { font-variant-numeric: tabular-nums; font-size: 15px; }
 
+/* ---- バックアップ ---- */
+.steps { margin: 0 0 8px; padding-left: 1.4em; font-size: 14px; }
+.steps li { margin: 2px 0; }
+.backup-notice { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.backup-notice span { flex: 1; min-width: 180px; }
+
 /* ---- レシート ---- */
 .receipt-btn { width: 100%; margin-top: 12px; font-weight: 700; }
 .hero .receipt-btn { margin-top: 14px; }

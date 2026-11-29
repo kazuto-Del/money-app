@@ -31,6 +31,10 @@ const fmtDate = (s) => {
   return `${d.getMonth() + 1}月${d.getDate()}日(${'日月火水木金土'[d.getDay()]})`;
 };
 const fmtMonth = (m) => `${m.slice(0, 4)}年${Number(m.slice(5))}月`;
+const daysSince = (s) => {
+  const n = Math.round((L.parseDate(today()) - L.parseDate(s)) / 86400000);
+  return n <= 0 ? '今日' : `${n}日前`;
+};
 
 function toast(msg) {
   const el = $('#toast');
@@ -657,7 +661,7 @@ function renderHome() {
   return `
     ${saveFailed ? '<div class="notice">保存できませんでした。ブラウザの設定（プライベートモードなど）を確認してください。</div>' : ''}
     ${overdue.length ? `<div class="notice">引き落とし日を過ぎた支払いが ${overdue.length} 件あります。払えていたら「支払い済み」を押してください。</div>` : ''}
-    ${backupOld ? '<div class="notice soft">しばらくバックアップしていません。<a href="#settings">設定</a>からバックアップを書き出しておくと安心です。</div>' : ''}
+    ${backupOld ? `<div class="notice soft backup-notice"><span>${last ? `最後のバックアップから${daysSince(last)}です。` : 'まだバックアップがありません。'}iCloud Drive に保存しておくと安心です。</span><button class="btn small primary" data-act="export">今すぐ保存</button></div>` : ''}
 
     <section class="card hero">
       <div class="label">使えるお金</div>
@@ -856,35 +860,60 @@ function renderSettings() {
 
     <section class="card">
       <h2>バックアップ</h2>
-      <p style="margin:0 0 4px">データはこの端末のブラウザの中だけに保存されています。ブラウザのデータを消すと記録も消えるので、ときどきファイルに書き出しておいてください。</p>
-      <div class="meta" style="color:var(--muted);font-size:13px">最後に書き出した日：${last ? fmtDate(last) : 'まだありません'}</div>
+      <p style="margin:0 0 6px">データはこのスマホの中だけに保存されています。機種変更や故障に備えて、月に1回くらい iCloud Drive に保存しておいてください。</p>
+      <ol class="steps">
+        <li>「バックアップを書き出す」を押す</li>
+        <li>共有メニューで「"ファイル"に保存」を選ぶ</li>
+        <li>「iCloud Drive」を選んで「保存」</li>
+      </ol>
+      <div class="meta" style="color:var(--muted);font-size:13px">最後に書き出した日：${last ? `${fmtDate(last)}（${daysSince(last)}）` : 'まだありません'}</div>
       <div class="row-btns">
         <button class="btn primary" data-act="export">バックアップを書き出す</button>
-        <label class="btn">バックアップを読み込む<input type="file" accept="application/json,.json" data-import hidden></label>
+        <label class="btn">バックアップを読み込む<input type="file" accept=".json,application/json" data-import hidden></label>
       </div>
+      <small class="hint" style="display:block;margin-top:8px;color:var(--muted)">新しいiPhoneでは、「バックアップを読み込む」→ iCloud Drive の保存したファイルを選ぶと元に戻せます。</small>
     </section>
 
-    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v1</p>
+    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v4</p>
   `;
 }
 
 // ---------- バックアップ ----------
+// iPhone では共有メニューが開くので、「"ファイル"に保存」→ iCloud Drive を選べる
+// 共有メニューはボタンを押した直後でないと開けないため、保存の処理より先に呼ぶ
 async function exportBackup() {
+  const date = today();
+  const snapshot = { ...state, meta: { ...(state.meta || {}), lastBackup: date } };
+  const data = JSON.stringify({ app: 'zaisan-note', version: L.STATE_VERSION, exportedAt: new Date().toISOString(), state: snapshot }, null, 2);
+  const file = new File([data], `zaisan-backup-${date}.json`, { type: 'application/json' });
+
+  let shared = false;
+  if (navigator.canShare?.({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+      shared = true;
+    } catch (e) {
+      if (e?.name === 'AbortError') {
+        toast('書き出しをやめました');
+        return;
+      }
+      console.warn('share failed, falling back to download', e);
+    }
+  }
+  if (!shared) {
+    const url = URL.createObjectURL(file);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
   await commit(() => {
     state.meta ||= {};
-    state.meta.lastBackup = today();
-  });
-  const data = JSON.stringify({ app: 'zaisan-note', version: L.STATE_VERSION, exportedAt: new Date().toISOString(), state }, null, 2);
-  const blob = new Blob([data], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `zaisan-backup-${today()}.json`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  toast('バックアップを書き出しました');
+    state.meta.lastBackup = date;
+  }, shared ? 'バックアップを渡しました。保存先を確認してください' : 'バックアップを書き出しました');
 }
 
 async function importBackup(file) {
