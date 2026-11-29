@@ -228,6 +228,84 @@ test('バックアップの確認', () => {
   eq(typeof L.validateState({ accounts: [] }), 'string');
 });
 
+// ---------- 入金予定 ----------
+function salaryRule(s, extra = {}) {
+  return { id: 'in1', name: '給料', amount: 250000, accountId: 'bank', day: 25, categoryId: L.findCategoryByName(s, '給料').id, startMonth: '2026-11', active: true, generated: [], createdOn: '2026-11-01', ...extra };
+}
+
+test('毎月の入金から入金予定が作られ、使えるお金には足さない', () => {
+  const s = setup();
+  s.incomeRules.push(salaryRule(s));
+  L.generateRecurring(s, '2026-11-29', id);
+  eq(s.incomes.map((i) => i.dueDate), ['2026-11-25', '2026-12-25']);
+  eq(L.availableMoney(s), 105000, '入金予定は足さない');
+  eq(s.payments.length, 0, '支払い予定には入らない');
+});
+
+test('入金済みにすると、実際の金額で口座に足される', () => {
+  const s = setup();
+  s.incomeRules.push(salaryRule(s));
+  L.generateRecurring(s, '2026-11-20', id);
+  const inc = s.incomes[0];
+  L.receiveIncome(s, inc.id, 248500, '2026-11-25', id);
+  eq(L.accountBalance(s, 'bank'), 348500);
+  eq([inc.status, inc.amount, inc.receivedOn], ['received', 248500, '2026-11-25']);
+  eq(L.monthSummary(s, '2026-11').income, 248500, 'まとめの入金にも入る');
+});
+
+test('入金の記録を消すと、入金予定に戻る', () => {
+  const s = setup();
+  s.incomeRules.push(salaryRule(s));
+  L.generateRecurring(s, '2026-11-20', id);
+  const tx = L.receiveIncome(s, s.incomes[0].id, 250000, '2026-11-25', id);
+  L.deleteTransaction(s, tx.id);
+  eq(s.incomes[0].status, 'pending');
+  eq(L.accountBalance(s, 'bank'), 100000);
+});
+
+test('次の給料日までに使えるお金：給料日より後の支払いは引かない', () => {
+  const s = setup();
+  s.incomeRules.push(salaryRule(s));
+  L.generateRecurring(s, '2026-11-29', id);
+  L.receiveIncome(s, s.incomes[0].id, 250000, '2026-11-29', id); // 11/25分は確認済み
+  s.payments.push(
+    { id: 'p1', name: '家賃', amount: 55000, accountId: 'bank', dueDate: '2026-12-20', status: 'pending', createdOn: '2026-11-20' },
+    { id: 'p2', name: 'カード', amount: 30000, accountId: 'bank', dueDate: '2026-12-27', status: 'pending', createdOn: '2026-11-20' },
+    { id: 'p3', name: '同じ日', amount: 1000, accountId: 'bank', dueDate: '2026-12-25', status: 'pending', createdOn: '2026-11-20' }
+  );
+  const u = L.untilPayday(s, '2026-11-29');
+  eq(u.payday.dueDate, '2026-12-25');
+  eq(u.days, 26);
+  eq(u.amount, 355000 - 55000 - 1000, '12/27 のカードは引かない、給料日当日の分は引く');
+  eq(u.perDay, Math.floor(299000 / 26));
+});
+
+test('給料以外の入金予定は「次の給料日」にしない', () => {
+  const s = setup();
+  s.incomes.push({ id: 'x', name: 'お小遣い', amount: 5000, accountId: 'bank', dueDate: '2026-12-01', categoryId: L.findCategoryByName(s, 'お小遣い').id, status: 'pending', createdOn: '2026-11-29' });
+  eq(L.untilPayday(s, '2026-11-29'), null);
+});
+
+test('給料日当日は1日あたりを出さない', () => {
+  const s = setup();
+  s.incomeRules.push(salaryRule(s));
+  L.generateRecurring(s, '2026-11-25', id);
+  const u = L.untilPayday(s, '2026-11-25');
+  eq([u.days, u.perDay], [0, null]);
+});
+
+test('毎月の入金を変更・停止すると、先の入金予定も変わる', () => {
+  const s = setup();
+  const r = salaryRule(s);
+  s.incomeRules.push(r);
+  L.generateRecurring(s, '2026-11-29', id);
+  L.updateRecurring(s, r, { amount: 260000, day: 24 }, true, '2026-11-29', id);
+  eq(s.incomes.map((i) => [i.dueDate, i.amount]), [['2026-11-25', 250000], ['2026-12-24', 260000]]);
+  L.updateRecurring(s, r, {}, false, '2026-11-29', id);
+  eq(s.incomes.map((i) => i.dueDate), ['2026-11-25']);
+  eq(s.payments.length, 0, '支払い予定には触らない');
+});
+
 // ---------- 予算 ----------
 test('予算：口座からの支出とカード払いを数え、カードの請求の引き落としは数えない', () => {
   const s = setup();

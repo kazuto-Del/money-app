@@ -88,6 +88,8 @@ export function defaultState(newId) {
     cards: [],
     recurring: [],
     payments: [],
+    incomeRules: [],
+    incomes: [],
     budgets: {},
     meta: {},
   };
@@ -218,6 +220,14 @@ export function deleteTransaction(state, txId) {
     }
     return;
   }
+  if (tx.incomeId) {
+    const inc = (state.incomes || []).find((x) => x.id === tx.incomeId);
+    if (inc) {
+      inc.status = 'pending';
+      delete inc.receivedOn;
+      delete inc.txId;
+    }
+  }
   if (tx.paymentId) {
     const p = state.payments.find((x) => x.id === tx.paymentId);
     if (p) {
@@ -234,11 +244,19 @@ export const RECURRING_LOOKAHEAD_DAYS = 31;
 // 毎月くり返しの支払いから、まだ作っていない月の予定を作る
 // 引き落とし日が今日から 31 日以内に来る分まで作るので、月末でも来月の家賃が「使えるお金」から引かれる
 // 一度作った月は generated に記録するので、予定を消しても作り直されない
+// 毎月の入金（給料など）も同じ仕組みで「入金予定」を作る
 export function generateRecurring(state, today, newId) {
+  const a = generateFromRules(state, 'recurring', 'payments', today, newId);
+  const b = generateFromRules(state, 'incomeRules', 'incomes', today, newId);
+  return a || b;
+}
+
+function generateFromRules(state, ruleKey, listKey, today, newId) {
   const horizon = addDays(today, RECURRING_LOOKAHEAD_DAYS);
   const lastMonth = monthOf(horizon);
   let changed = false;
-  for (const r of state.recurring) {
+  state[listKey] ||= [];
+  for (const r of state[ruleKey] || []) {
     if (!r.active) continue;
     r.generated ||= [];
     for (let m = r.startMonth; m <= lastMonth; m = addMonths(m, 1)) {
@@ -247,7 +265,7 @@ export function generateRecurring(state, today, newId) {
       if (dueDate > horizon) continue; // まだ先なので、近づいてから作る
       // グラフ用：引き落とし日の 31 日前から「まだ払っていない予定」として数える
       const shownFrom = addDays(dueDate, -RECURRING_LOOKAHEAD_DAYS);
-      state.payments.push({
+      state[listKey].push({
         id: newId(),
         name: r.name,
         amount: r.amount,
@@ -268,13 +286,15 @@ export function generateRecurring(state, today, newId) {
 
 // 毎月の支払いを変更する。まだ引き落とし日が来ていない作成済みの予定にも反映する
 // 止めた（解約した）ときは、先の予定を消す
+// 毎月の入金にも使う（r が incomeRules の中にあれば入金予定を直す）
 export function updateRecurring(state, r, vals, active, today, newId) {
+  const listKey = (state.incomeRules || []).includes(r) ? 'incomes' : 'payments';
   const wasActive = r.active;
   Object.assign(r, vals, { active });
   r.generated ||= [];
-  const upcoming = state.payments.filter((p) => p.recurringId === r.id && p.status === 'pending' && p.dueDate > today);
+  const upcoming = state[listKey].filter((p) => p.recurringId === r.id && p.status === 'pending' && p.dueDate > today);
   if (!active) {
-    state.payments = state.payments.filter((p) => !upcoming.includes(p));
+    state[listKey] = state[listKey].filter((p) => !upcoming.includes(p));
     r.generated = r.generated.filter((m) => !upcoming.some((p) => p.month === m));
   } else {
     for (const p of upcoming) {
@@ -294,6 +314,53 @@ export function updateRecurring(state, r, vals, active, today, newId) {
     }
   }
   generateRecurring(state, today, newId);
+}
+
+// ---------- 入金予定（給料など） ----------
+// state.incomeRules: 毎月の入金（形は recurring と同じ）
+// state.incomes: 入金予定 [{ id, name, amount, accountId, dueDate, categoryId, recurringId?, month?,
+//                          status: 'pending'|'received', createdOn, receivedOn?, txId? }]
+export function pendingIncomes(state) {
+  return (state.incomes || []).filter((i) => i.status === 'pending').sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+}
+
+// 入金済みにする。実際の金額で口座に足す（給料は毎月少し違うので）
+// 早めに入っていれば今日、日付を過ぎて確認したなら入金日の日付で記録する
+export function receiveIncome(state, incomeId, amount, today, newId) {
+  const inc = (state.incomes || []).find((x) => x.id === incomeId);
+  if (!inc || inc.status !== 'pending') return null;
+  const date = inc.dueDate < today ? inc.dueDate : today;
+  const tx = {
+    id: newId(),
+    type: 'income',
+    amount,
+    accountId: inc.accountId,
+    date,
+    categoryId: inc.categoryId ?? null,
+    memo: inc.name,
+    incomeId: inc.id,
+  };
+  state.transactions.push(tx);
+  Object.assign(inc, { status: 'received', amount, receivedOn: date, txId: tx.id });
+  return tx;
+}
+
+// 次の給料日：カテゴリが「給料」の入金予定のうち、今日以降でいちばん近いもの
+export function nextPayday(state, today) {
+  const salary = findCategoryByName(state, '給料')?.id;
+  if (!salary) return null;
+  return pendingIncomes(state).find((i) => i.categoryId === salary && i.dueDate >= today) || null;
+}
+
+// 次の給料日までに使えるお金 = 合計資産 − 給料日までに引き落とされる支払い予定
+// 給料日より後の支払いは、給料で払う前提にして引かない
+export function untilPayday(state, today) {
+  const payday = nextPayday(state, today);
+  if (!payday) return null;
+  const dueBefore = pendingPayments(state).filter((p) => p.dueDate <= payday.dueDate);
+  const amount = totalAssets(state) - dueBefore.reduce((s, p) => s + p.amount, 0);
+  const days = Math.round((parseDate(payday.dueDate) - parseDate(today)) / 86400000);
+  return { payday, amount, days, perDay: days > 0 ? Math.floor(amount / days) : null };
 }
 
 // ---------- カード払い（レシートから） ----------

@@ -1,6 +1,6 @@
 // オフラインでも開けるように、アプリのファイルをスマホに保存しておく仕組み
 // アプリを更新したら VERSION の数字を上げる（古い保存分が入れ替わる）
-const VERSION = 'v6';
+const VERSION = 'v7';
 const CACHE = `zaisan-${VERSION}`;
 const FILES = [
   './',
