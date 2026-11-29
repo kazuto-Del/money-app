@@ -227,34 +227,72 @@ export function deleteTransaction(state, txId) {
   }
 }
 
-// 毎月くり返しの支払いから、まだ作っていない月の予定を作る（今月分まで）
+// 毎月の支払いを、引き落とし日の何日前から「支払い予定」に出すか
+export const RECURRING_LOOKAHEAD_DAYS = 31;
+
+// 毎月くり返しの支払いから、まだ作っていない月の予定を作る
+// 引き落とし日が今日から 31 日以内に来る分まで作るので、月末でも来月の家賃が「使えるお金」から引かれる
 // 一度作った月は generated に記録するので、予定を消しても作り直されない
 export function generateRecurring(state, today, newId) {
-  const thisMonth = monthOf(today);
+  const horizon = addDays(today, RECURRING_LOOKAHEAD_DAYS);
+  const lastMonth = monthOf(horizon);
   let changed = false;
   for (const r of state.recurring) {
     if (!r.active) continue;
     r.generated ||= [];
-    for (let m = r.startMonth; m <= thisMonth; m = addMonths(m, 1)) {
+    for (let m = r.startMonth; m <= lastMonth; m = addMonths(m, 1)) {
       if (r.generated.includes(m)) continue;
-      const firstDay = `${m}-01`;
+      const dueDate = dueDateFor(m, r.day);
+      if (dueDate > horizon) continue; // まだ先なので、近づいてから作る
+      // グラフ用：引き落とし日の 31 日前から「まだ払っていない予定」として数える
+      const shownFrom = addDays(dueDate, -RECURRING_LOOKAHEAD_DAYS);
       state.payments.push({
         id: newId(),
         name: r.name,
         amount: r.amount,
         accountId: r.accountId,
-        dueDate: dueDateFor(m, r.day),
+        dueDate,
         categoryId: r.categoryId ?? null,
         recurringId: r.id,
         month: m,
         status: 'pending',
-        createdOn: r.createdOn > firstDay ? r.createdOn : firstDay,
+        createdOn: r.createdOn > shownFrom ? r.createdOn : shownFrom,
       });
       r.generated.push(m);
       changed = true;
     }
   }
   return changed;
+}
+
+// 毎月の支払いを変更する。まだ引き落とし日が来ていない作成済みの予定にも反映する
+// 止めた（解約した）ときは、先の予定を消す
+export function updateRecurring(state, r, vals, active, today, newId) {
+  const wasActive = r.active;
+  Object.assign(r, vals, { active });
+  r.generated ||= [];
+  const upcoming = state.payments.filter((p) => p.recurringId === r.id && p.status === 'pending' && p.dueDate > today);
+  if (!active) {
+    state.payments = state.payments.filter((p) => !upcoming.includes(p));
+    r.generated = r.generated.filter((m) => !upcoming.some((p) => p.month === m));
+  } else {
+    for (const p of upcoming) {
+      Object.assign(p, {
+        name: r.name,
+        amount: r.amount,
+        accountId: r.accountId,
+        categoryId: r.categoryId ?? null,
+        dueDate: dueDateFor(p.month, r.day),
+      });
+    }
+    // 止めていた間に引き落とし日が過ぎた月は作らない
+    if (!wasActive) {
+      for (let m = r.startMonth; dueDateFor(m, r.day) <= today; m = addMonths(m, 1)) {
+        if (!r.generated.includes(m)) r.generated.push(m);
+      }
+    }
+  }
+  generateRecurring(state, today, newId);
 }
 
 // ---------- カード払い（レシートから） ----------

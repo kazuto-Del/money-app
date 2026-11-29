@@ -532,7 +532,7 @@ function openPaymentModal(p = null) {
       ${field('払う口座', accountSelect('accountId', p?.accountId))}
       ${field('引き落とし日', `<input type="date" name="dueDate" value="${p?.dueDate ?? today()}">`)}
       ${field('カテゴリ', categorySelect('categoryId', 'expense', p?.categoryId ?? L.findCategoryByName(state, '固定費')?.id))}
-      ${p?.recurringId ? '<small class="hint">毎月の支払いから自動で作られた予定です。ここで変えても、来月以降の金額は変わりません（設定から変更できます）。</small>' : ''}
+      ${p?.recurringId ? '<small class="hint">毎月の支払いから自動で作られた予定です。ここではこの回だけが変わります（毎回の金額は設定から変更できます）。</small>' : ''}
       ${isPaid ? '<small class="hint">支払い済みです。未払いに戻すには、履歴からこの支払いの記録を削除してください。</small>' : ''}
     `,
     async onSubmit(fd) {
@@ -578,7 +578,7 @@ function openRecurringModal(r = null) {
       ${field('カテゴリ', categorySelect('categoryId', 'expense', r?.categoryId ?? L.findCategoryByName(state, '固定費')?.id))}
       ${r ? '' : field('いつの分から', `<input type="month" name="startMonth" value="${L.monthOf(today())}">`)}
       ${r ? `<label class="field"><span>状態</span><select name="active"><option value="1" ${r.active ? 'selected' : ''}>続ける</option><option value="0" ${r.active ? '' : 'selected'}>止める（解約した）</option></select></label>` : ''}
-      ${r ? '<small class="hint">金額などの変更は、来月以降の予定から反映されます。</small>' : ''}
+      ${r ? '<small class="hint">変更は、まだ引き落とし日が来ていない予定にも反映されます。「止める」にすると、先の予定は消えます。</small>' : '<small class="hint">引き落とし日の1か月前から「支払い予定」に表示され、「使えるお金」から差し引かれます。</small>'}
     `,
     async onSubmit(fd) {
       const name = String(fd.get('name') || '').trim();
@@ -590,17 +590,11 @@ function openRecurringModal(r = null) {
       const vals = { name, amount: amt.value, accountId: fd.get('accountId'), day, categoryId: fd.get('categoryId') || null };
       await commit(() => {
         if (r) {
-          const wasActive = r.active;
-          Object.assign(r, vals, { active: fd.get('active') === '1' });
-          // 止めていた間の月は作らない
-          if (!wasActive && r.active) {
-            const thisMonth = L.monthOf(today());
-            for (let m = r.startMonth; m < thisMonth; m = L.addMonths(m, 1)) if (!r.generated.includes(m)) r.generated.push(m);
-          }
+          L.updateRecurring(state, r, vals, fd.get('active') === '1', today(), newId);
         } else {
           state.recurring.push({ id: newId(), ...vals, startMonth: fd.get('startMonth') || L.monthOf(today()), active: true, generated: [], createdOn: today() });
+          L.generateRecurring(state, today(), newId);
         }
-        L.generateRecurring(state, today(), newId);
       }, r ? '更新しました' : `「${name}」を毎月の支払いに追加しました`);
     },
     onDelete: r

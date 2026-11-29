@@ -103,6 +103,52 @@ test('期限切れの判定', () => {
   eq(L.isOverdue({ ...p, status: 'paid' }, '2026-12-01'), false);
 });
 
+test('月末なら、来月の家賃も支払い予定に入り「使えるお金」から引かれる', () => {
+  const s = setup();
+  s.recurring.push({ id: 'r1', name: '家賃', amount: 50000, accountId: 'bank', day: 25, categoryId: null, startMonth: '2026-12', active: true, generated: [], createdOn: '2026-11-29' });
+  L.generateRecurring(s, '2026-11-29', id);
+  eq(s.payments.map((p) => p.dueDate), ['2026-12-25']);
+  eq(L.availableMoney(s), 105000 - 50000);
+});
+
+test('引き落とし日が31日より先の分は、まだ作らない', () => {
+  const s = setup();
+  s.recurring.push({ id: 'r1', name: 'サブスク', amount: 1000, accountId: 'bank', day: 31, categoryId: null, startMonth: '2026-11', active: true, generated: [], createdOn: '2026-11-01' });
+  L.generateRecurring(s, '2026-11-29', id);
+  eq(s.payments.map((p) => p.dueDate), ['2026-11-30'], '12/31 は 32 日先');
+  L.generateRecurring(s, '2026-11-30', id);
+  eq(s.payments.map((p) => p.dueDate), ['2026-11-30', '2026-12-31'], '1日たてば出てくる');
+  eq(s.payments[1].createdOn, '2026-11-30', 'グラフでは31日前から未払いとして数える');
+});
+
+test('毎月の支払いを変更すると、まだ来ていない予定も変わる', () => {
+  const s = setup();
+  const r = { id: 'r1', name: '家賃', amount: 50000, accountId: 'bank', day: 25, categoryId: null, startMonth: '2026-11', active: true, generated: [], createdOn: '2026-11-01' };
+  s.recurring.push(r);
+  L.generateRecurring(s, '2026-11-29', id); // 11/25（過ぎた） と 12/25
+  L.updateRecurring(s, r, { name: '家賃', amount: 52000, accountId: 'bank', day: 27, categoryId: null }, true, '2026-11-29', id);
+  eq(s.payments.map((p) => [p.dueDate, p.amount]), [['2026-11-25', 50000], ['2026-12-27', 52000]], '過ぎた回はそのまま');
+});
+
+test('毎月の支払いを止めると先の予定が消え、再開すると作り直される', () => {
+  const s = setup();
+  const r = { id: 'r1', name: 'サブスク', amount: 1000, accountId: 'bank', day: 10, categoryId: null, startMonth: '2026-11', active: true, generated: [], createdOn: '2026-11-01' };
+  s.recurring.push(r);
+  L.generateRecurring(s, '2026-11-29', id); // 11/10 と 12/10
+  L.updateRecurring(s, r, {}, false, '2026-11-29', id);
+  eq(s.payments.map((p) => p.dueDate), ['2026-11-10'], '先の予定だけ消える');
+  L.updateRecurring(s, r, {}, true, '2026-11-29', id);
+  eq(s.payments.map((p) => p.dueDate), ['2026-11-10', '2026-12-10']);
+});
+
+test('止めていた間の月は、再開しても作らない', () => {
+  const s = setup();
+  const r = { id: 'r1', name: 'x', amount: 1000, accountId: 'bank', day: 10, categoryId: null, startMonth: '2026-09', active: false, generated: ['2026-09'], createdOn: '2026-09-01' };
+  s.recurring.push(r);
+  L.updateRecurring(s, r, {}, true, '2026-11-29', id);
+  eq(s.payments.map((p) => p.dueDate), ['2026-12-10']);
+});
+
 test('毎月の支払いは今月分まで作られ、2回目は増えない', () => {
   const s = setup();
   s.recurring.push({ id: 'r1', name: '家賃', amount: 50000, accountId: 'bank', day: 31, categoryId: null, startMonth: '2026-01', active: true, generated: [], createdOn: '2026-01-01' });
