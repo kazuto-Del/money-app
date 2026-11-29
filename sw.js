@@ -1,6 +1,6 @@
 // オフラインでも開けるように、アプリのファイルをスマホに保存しておく仕組み
 // アプリを更新したら VERSION の数字を上げる（古い保存分が入れ替わる）
-const VERSION = 'v1';
+const VERSION = 'v2';
 const CACHE = `zaisan-${VERSION}`;
 const FILES = [
   './',
@@ -11,6 +11,9 @@ const FILES = [
   './js/logic.js',
   './js/db.js',
   './js/charts.js',
+  './js/receipt.js',
+  './js/ocr.js',
+  // vendor/ の読み取り部品（約6MB）は、初めて使ったときに保存する
   './icons/icon.svg',
   './icons/icon-180.png',
   './icons/icon-192.png',

@@ -206,6 +206,17 @@ export function deleteTransaction(state, txId) {
   const tx = state.transactions.find((t) => t.id === txId);
   if (!tx) return;
   state.transactions = state.transactions.filter((t) => t.id !== txId);
+  if (tx.type === 'card') {
+    // カード払いを消したら、まだ見込みの請求からは差し引く
+    const p = state.payments.find((x) => x.id === tx.paymentId);
+    if (p && tx.addedToBill && p.estimate && p.status === 'pending') {
+      p.amount -= tx.amount;
+      if (p.amount <= 0 && !state.transactions.some((t) => t.paymentId === p.id)) {
+        state.payments = state.payments.filter((x) => x.id !== p.id);
+      }
+    }
+    return;
+  }
   if (tx.paymentId) {
     const p = state.payments.find((x) => x.id === tx.paymentId);
     if (p) {
@@ -244,6 +255,91 @@ export function generateRecurring(state, today, newId) {
     }
   }
   return changed;
+}
+
+// ---------- カード払い（レシートから） ----------
+// 買った日から、何月の引き落としになるかを決める
+// closingDay: 締め日（31 = 月末）、payOffset: 締めた月の何か月後に払うか（翌月 = 1）
+export function cardBillMonth(card, purchaseDate) {
+  const month = monthOf(purchaseDate);
+  const closing = Math.min(card.closingDay ?? 31, daysInMonth(month));
+  const day = Number(purchaseDate.slice(8, 10));
+  const closingMonth = day <= closing ? month : addMonths(month, 1);
+  return addMonths(closingMonth, card.payOffset ?? 1);
+}
+
+export function cardBillName(card, month, estimate) {
+  return `${card.name}（${Number(month.slice(5))}月引き落とし${estimate ? '・見込み' : ''}）`;
+}
+
+// カード払いを記録して、その月の請求の見込みに足し込む
+// 返り値: { tx, payment, added } added=false のときは、実際の請求額が入力済みなので足していない
+export function addCardPurchase(state, { cardId, amount, date, memo, categoryId }, today, newId) {
+  const card = state.cards.find((c) => c.id === cardId);
+  if (!card) return null;
+  const month = cardBillMonth(card, date);
+  let payment = state.payments.find((p) => p.cardId === cardId && p.month === month);
+  let added = true;
+  if (!payment) {
+    payment = {
+      id: newId(),
+      name: cardBillName(card, month, true),
+      amount: 0,
+      accountId: card.accountId,
+      dueDate: dueDateFor(month, card.dueDay),
+      categoryId: findCategoryByName(state, 'カード支払い')?.id ?? null,
+      cardId,
+      month,
+      status: 'pending',
+      estimate: true,
+      createdOn: today,
+    };
+    state.payments.push(payment);
+  }
+  if (payment.estimate && payment.status === 'pending') payment.amount += amount;
+  else added = false;
+  const tx = {
+    id: newId(),
+    type: 'card', // 残高・合計資産・まとめには影響しない（請求を払ったときに引く）
+    amount,
+    accountId: null,
+    cardId,
+    date,
+    memo: memo || '',
+    categoryId: categoryId ?? null,
+    paymentId: payment.id,
+    addedToBill: added,
+  };
+  state.transactions.push(tx);
+  return { tx, payment, added };
+}
+
+// カードの請求額を入力する。見込みがあれば実際の金額に置き換える
+// 返り値: 'replaced' | 'created' | 'duplicate'（実際の請求額がもう入っている）
+export function setCardBill(state, card, month, amount, today, newId, { allowDuplicate = false } = {}) {
+  const existing = state.payments.find((p) => p.cardId === card.id && p.month === month && p.status === 'pending');
+  if (existing?.estimate) {
+    existing.amount = amount;
+    existing.estimate = false;
+    existing.name = cardBillName(card, month, false);
+    existing.dueDate = dueDateFor(month, card.dueDay);
+    existing.accountId = card.accountId;
+    return 'replaced';
+  }
+  if (existing && !allowDuplicate) return 'duplicate';
+  state.payments.push({
+    id: newId(),
+    name: cardBillName(card, month, false),
+    amount,
+    accountId: card.accountId,
+    dueDate: dueDateFor(month, card.dueDay),
+    categoryId: findCategoryByName(state, 'カード支払い')?.id ?? null,
+    cardId: card.id,
+    month,
+    status: 'pending',
+    createdOn: today,
+  });
+  return 'created';
 }
 
 // 残高を通帳に合わせる。差額を「調整」として記録する

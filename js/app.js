@@ -20,7 +20,7 @@ const ui = {
   summaryMonth: L.monthOf(L.todayStr()),
 };
 
-const TYPE_LABEL = { initial: '最初の残高', income: '入金', expense: '支出', transfer: '振替', adjust: '残高の修正' };
+const TYPE_LABEL = { initial: '最初の残高', income: '入金', expense: '支出', transfer: '振替', adjust: '残高の修正', card: 'カード払い' };
 const TITLES = { home: '財産ノート', history: '履歴', summary: '今月のまとめ', settings: '設定' };
 
 const accountName = (id) => state.accounts.find((a) => a.id === id)?.name ?? '(削除した口座)';
@@ -117,48 +117,105 @@ function needAccount() {
 }
 
 // ---------- 入金・支出・振替の入力 ----------
-function openEntryModal(tx = null, presetType = 'expense', presetAccountId = null) {
+// prefill: レシートから読み取った値 { amount, date, candidates }
+function openEntryModal(tx = null, presetType = 'expense', presetAccountId = null, prefill = null) {
   if (needAccount()) return;
   if (tx && (tx.type === 'initial' || tx.type === 'adjust')) return openSimpleTxModal(tx);
+  if (tx && tx.type === 'card') return openCardTxModal(tx);
   const type = tx?.type ?? presetType;
   const accounts = sortedAccounts();
   const from = tx?.accountId ?? presetAccountId ?? accounts[0].id;
   const to = tx?.toAccountId ?? (accounts.find((a) => a.id !== from)?.id || from);
   const linked = tx?.paymentId ? state.payments.find((p) => p.id === tx.paymentId) : null;
+  const lastCat = state.meta?.lastExpenseCat ?? null;
+  const expenseCat = tx?.type === 'expense' ? tx.categoryId : prefill ? lastCat : null;
+  // 支出の「払い方」: 口座 or カード（カードは新しく記録するときだけ）
+  const lastPay = prefill && state.meta?.lastPayWith;
+  const payDefault = tx ? from : presetAccountId ?? (lastPay && payOptionExists(lastPay) ? lastPay : from);
+  const payWithSelect = `<select name="payWith">
+      <optgroup label="口座から">${accounts.map((a) => `<option value="${a.id}" ${a.id === payDefault ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</optgroup>
+      ${!tx && state.cards.length ? `<optgroup label="カード払い">${state.cards.map((c) => `<option value="card:${c.id}" ${'card:' + c.id === payDefault ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</optgroup>` : ''}
+    </select>`;
+  const chips = prefill?.candidates?.length
+    ? `<div class="chips"><small class="hint">レシートで見つかった金額（タップで入力）</small><div class="row-btns">${prefill.candidates
+        .map((v) => `<button type="button" class="btn small chip ${v === prefill.amount ? 'on' : ''}" data-amount="${v}">${L.fmtYen(v)}</button>`)
+        .join('')}</div></div>`
+    : '';
+  const receiptNote = prefill
+    ? `<small class="hint">${prefill.amount ? '読み取った合計金額を入れました。レシートと見比べて確認してください。' : '合計金額を見つけられませんでした。下の候補から選ぶか、入力してください。'}${prefill.date ? '' : ' 日付は読み取れなかったので今日にしています。'}</small>`
+    : '';
 
   openModal({
-    title: tx ? '記録を編集' : '記録を追加',
+    title: tx ? '記録を編集' : prefill ? 'レシートの内容を確認' : '記録を追加',
     body: `
-      <div class="seg" role="radiogroup" aria-label="種類">
+      <div class="seg ${prefill ? 'hidden' : ''}" role="radiogroup" aria-label="種類">
         ${['expense', 'income', 'transfer']
           .map((t) => `<label><input type="radio" name="type" value="${t}" ${t === type ? 'checked' : ''}><span>${TYPE_LABEL[t]}</span></label>`)
           .join('')}
       </div>
-      ${field('金額（円）', amountInput('amount', tx?.amount ?? ''))}
-      <div data-show="expense income">${field('口座', accountSelect('accountId', from))}</div>
+      ${!tx && !prefill ? '<button type="button" class="btn receipt-btn" data-receipt>📷 レシートを読む</button>' : ''}
+      ${receiptNote}
+      ${field('金額（円）', amountInput('amount', tx?.amount ?? prefill?.amount ?? ''))}
+      ${chips}
+      <div data-show="expense">${field(tx ? '口座' : '払い方', payWithSelect)}<small class="hint hidden" data-card-note></small></div>
+      <div data-show="income">${field('口座', accountSelect('accountId', from))}</div>
       <div data-show="transfer">${field('移す元の口座', accountSelect('fromId', from))}</div>
       <div data-show="transfer">${field('移す先の口座', accountSelect('toId', to))}</div>
-      ${field('日付', `<input type="date" name="date" value="${tx?.date ?? today()}">`)}
-      <div data-show="expense">${field('カテゴリ', categorySelect('expenseCat', 'expense', tx?.type === 'expense' ? tx.categoryId : null))}</div>
+      ${field('日付', `<input type="date" name="date" value="${tx?.date ?? prefill?.date ?? today()}">`)}
+      <div data-show="expense">${field('カテゴリ', categorySelect('expenseCat', 'expense', expenseCat))}</div>
       <div data-show="income">${field('カテゴリ', categorySelect('incomeCat', 'income', tx?.type === 'income' ? tx.categoryId : null))}</div>
-      ${field('メモ（なくてもOK）', `<input name="memo" maxlength="80" value="${esc(tx?.memo ?? '')}">`)}
+      ${field(prefill ? 'メモ（店名など）' : 'メモ（なくてもOK）', `<input name="memo" maxlength="80" value="${esc(tx?.memo ?? '')}">`)}
       ${linked ? `<small class="hint">「${esc(linked.name)}」の支払いの記録です。削除すると支払い予定は未払いに戻ります。</small>` : ''}
     `,
     onOpen(form) {
+      const note = $('[data-card-note]', form);
       const sync = () => {
         const t = form.type.value;
         form.querySelectorAll('[data-show]').forEach((el) => el.classList.toggle('hidden', !el.dataset.show.split(' ').includes(t)));
+        const pw = form.payWith.value;
+        const card = pw.startsWith('card:') && state.cards.find((c) => c.id === pw.slice(5));
+        note.classList.toggle('hidden', !card || t !== 'expense');
+        if (card) {
+          const m = L.cardBillMonth(card, form.date.value || today());
+          note.textContent = `今は口座から引かず、${fmtMonth(m)}の引き落とし（${accountName(card.accountId)}）の見込みに足します。まとめのカテゴリ別には入りません。`;
+        }
       };
       form.querySelectorAll('input[name=type]').forEach((r) => r.addEventListener('change', sync));
+      form.payWith.addEventListener('change', sync);
+      form.date.addEventListener('change', sync);
+      form.querySelectorAll('[data-amount]').forEach((b) =>
+        b.addEventListener('click', () => {
+          form.amount.value = b.dataset.amount;
+          form.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === b));
+        })
+      );
+      $('[data-receipt]', form)?.addEventListener('click', () => {
+        $('#modal').close();
+        startReceipt();
+      });
       sync();
-      if (!tx) setTimeout(() => form.amount.focus(), 50);
+      if (!tx && !prefill) setTimeout(() => form.amount.focus(), 50);
     },
     async onSubmit(fd) {
       const t = fd.get('type');
       const amt = readAmount(fd, 'amount');
       if (amt.error) return amt.error;
       const date = fd.get('date') || today();
-      const rec = { id: tx?.id ?? newId(), type: t, amount: amt.value, date, memo: String(fd.get('memo') || '').trim() };
+      const memo = String(fd.get('memo') || '').trim();
+      const payWith = String(fd.get('payWith') || '');
+      if (t === 'expense' && payWith.startsWith('card:')) {
+        const categoryId = fd.get('expenseCat') || null;
+        let res;
+        await commit(() => {
+          res = L.addCardPurchase(state, { cardId: payWith.slice(5), amount: amt.value, date, memo, categoryId }, today(), newId);
+          state.meta ||= {};
+          state.meta.lastPayWith = payWith;
+          if (categoryId) state.meta.lastExpenseCat = categoryId;
+        });
+        toast(res?.added ? `${res.payment.name}に足しました` : 'カード払いを記録しました（請求額は入力済みなので足していません）');
+        return;
+      }
+      const rec = { id: tx?.id ?? newId(), type: t, amount: amt.value, date, memo };
       if (tx?.paymentId) rec.paymentId = tx.paymentId;
       if (t === 'transfer') {
         rec.accountId = fd.get('fromId');
@@ -166,7 +223,7 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
         if (rec.accountId === rec.toAccountId) return '移す元と移す先に、別の口座を選んでください';
         delete rec.paymentId;
       } else {
-        rec.accountId = fd.get('accountId');
+        rec.accountId = t === 'expense' ? payWith : fd.get('accountId');
         rec.categoryId = fd.get(t === 'expense' ? 'expenseCat' : 'incomeCat') || null;
         if (t !== 'expense') delete rec.paymentId;
       }
@@ -181,6 +238,11 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
           const p = state.payments.find((x) => x.id === rec.paymentId);
           if (p) p.paidOn = rec.date;
         }
+        if (t === 'expense' && !tx) {
+          state.meta ||= {};
+          state.meta.lastPayWith = rec.accountId;
+          if (rec.categoryId) state.meta.lastExpenseCat = rec.categoryId;
+        }
       }, tx ? '更新しました' : `${TYPE_LABEL[t]}を記録しました`);
     },
     onDelete: tx
@@ -190,6 +252,81 @@ function openEntryModal(tx = null, presetType = 'expense', presetAccountId = nul
         }
       : null,
   });
+}
+
+function payOptionExists(v) {
+  return v.startsWith('card:') ? state.cards.some((c) => 'card:' + c.id === v) : state.accounts.some((a) => a.id === v);
+}
+
+// カード払いの記録（金額は請求に足し込み済みなので、ここではメモとカテゴリだけ直せる）
+function openCardTxModal(tx) {
+  const card = state.cards.find((c) => c.id === tx.cardId);
+  const p = state.payments.find((x) => x.id === tx.paymentId);
+  openModal({
+    title: 'カード払い',
+    body: `
+      <div class="hero"><div class="label">${esc(card?.name ?? '(削除したカード)')}・${fmtDate(tx.date)}</div><div class="big">${L.fmtYen(tx.amount)}</div></div>
+      <small class="hint">${p ? `「${esc(p.name)}」${tx.addedToBill ? 'に足し込まれています。' : 'の請求額は入力済みだったので、足していません。'}` : ''}金額を直すときは、削除して記録し直してください。</small>
+      ${field('カテゴリ（メモ代わり）', categorySelect('categoryId', 'expense', tx.categoryId))}
+      ${field('メモ', `<input name="memo" maxlength="80" value="${esc(tx.memo ?? '')}">`)}
+    `,
+    async onSubmit(fd) {
+      await commit(() => {
+        tx.categoryId = fd.get('categoryId') || null;
+        tx.memo = String(fd.get('memo') || '').trim();
+      }, '更新しました');
+    },
+    async onDelete() {
+      const msg =
+        tx.addedToBill && p?.estimate && p.status === 'pending'
+          ? `削除すると「${p.name}」から ${L.fmtYen(tx.amount)} 差し引きます。よろしいですか？`
+          : 'この記録を削除しますか？';
+      if (!confirm(msg)) return '';
+      await commit(() => L.deleteTransaction(state, tx.id), '削除しました');
+    },
+  });
+}
+
+// ---------- レシート読み取り ----------
+function startReceipt() {
+  if (needAccount()) return;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*'; // iPhone では「写真を撮る」「写真ライブラリ」を選べる
+  input.addEventListener('change', () => {
+    const file = input.files?.[0];
+    if (file) runReceipt(file);
+  });
+  input.click();
+}
+
+async function runReceipt(file) {
+  const dlg = $('#modal');
+  dlg.innerHTML = `<div class="modal-form">
+      <h2>レシートを読み取り中</h2>
+      <p class="hint" data-status style="margin:0">準備しています</p>
+      <div class="progress"><div data-bar></div></div>
+      <small class="hint">初めてのときは読み取りの部品（約6MB）を読み込むので、少し時間がかかります。写真はこのスマホの外には送られません。</small>
+    </div>`;
+  dlg.showModal();
+  const status = $('[data-status]', dlg);
+  const bar = $('[data-bar]', dlg);
+  try {
+    const [{ readReceiptText }, { parseReceipt }] = await Promise.all([import('./ocr.js'), import('./receipt.js')]);
+    const text = await readReceiptText(file, (p, label) => {
+      bar.style.width = `${Math.round(p * 100)}%`;
+      status.textContent = label;
+    });
+    const r = parseReceipt(text, today());
+    console.info('[receipt]', text, r);
+    dlg.close();
+    openEntryModal(null, 'expense', null, { amount: r.total ?? '', date: r.date, candidates: r.candidates });
+  } catch (e) {
+    console.error(e);
+    dlg.close();
+    alert(`読み取りに失敗しました：${e.message || e}\n手で入力してください。`);
+    openEntryModal();
+  }
 }
 
 // 「最初の残高」「残高の修正」の編集
@@ -313,16 +450,22 @@ function openCardModal(card = null) {
     body: `
       ${field('カードの名前', `<input name="name" maxlength="30" placeholder="例：〇〇カード" value="${esc(card?.name ?? '')}">`)}
       ${field('引き落とし口座', accountSelect('accountId', card?.accountId))}
-      ${field('毎月の引き落とし日', `<input name="dueDay" type="number" min="1" max="31" inputmode="numeric" value="${card?.dueDay ?? 27}">`, '月末なら 31 にしてください')}
+      ${field('締め日', `<input name="closingDay" type="number" min="1" max="31" inputmode="numeric" value="${card?.closingDay ?? 31}">`, '月末締めなら 31。レシートのカード払いを、どの月の請求に足すかを決めるのに使います')}
+      ${field('引き落としの月', `<select name="payOffset"><option value="1" ${(card?.payOffset ?? 1) === 1 ? 'selected' : ''}>締めた翌月</option><option value="2" ${card?.payOffset === 2 ? 'selected' : ''}>締めた翌々月</option></select>`)}
+      ${field('引き落とし日', `<input name="dueDay" type="number" min="1" max="31" inputmode="numeric" value="${card?.dueDay ?? 27}">`, '月末なら 31 にしてください')}
     `,
     async onSubmit(fd) {
       const name = String(fd.get('name') || '').trim();
       const dueDay = Number(fd.get('dueDay'));
+      const closingDay = Number(fd.get('closingDay'));
+      const payOffset = Number(fd.get('payOffset')) === 2 ? 2 : 1;
       if (!name) return '名前を入力してください';
+      if (!Number.isInteger(closingDay) || closingDay < 1 || closingDay > 31) return '締め日は 1〜31 で入力してください';
       if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) return '引き落とし日は 1〜31 で入力してください';
+      const vals = { name, accountId: fd.get('accountId'), dueDay, closingDay, payOffset };
       await commit(() => {
-        if (card) Object.assign(card, { name, accountId: fd.get('accountId'), dueDay });
-        else state.cards.push({ id: newId(), name, accountId: fd.get('accountId'), dueDay });
+        if (card) Object.assign(card, vals);
+        else state.cards.push({ id: newId(), ...vals });
       }, card ? '更新しました' : `「${name}」を追加しました`);
     },
     onDelete: card
@@ -363,22 +506,17 @@ function openCardBillModal() {
       if (amt.error) return amt.error;
       const card = state.cards.find((c) => c.id === fd.get('cardId'));
       const month = fd.get('month') || thisMonth;
-      const dup = state.payments.find((p) => p.cardId === card.id && p.month === month);
-      if (dup && !confirm(`${card.name} の ${fmtMonth(month)} の請求はもう入力されています。もう 1 件追加しますか？`)) return '';
+      const est = state.payments.find((p) => p.cardId === card.id && p.month === month && p.status === 'pending' && p.estimate);
+      if (est && !confirm(`見込み ${L.fmtYen(est.amount)} を、実際の請求額 ${L.fmtYen(amt.value)} に置き換えます。よろしいですか？`)) return '';
+      let result;
       await commit(() => {
-        state.payments.push({
-          id: newId(),
-          name: `${card.name}（${Number(month.slice(5))}月引き落とし）`,
-          amount: amt.value,
-          accountId: card.accountId,
-          dueDate: L.dueDateFor(month, card.dueDay),
-          categoryId: L.findCategoryByName(state, 'カード支払い')?.id ?? null,
-          cardId: card.id,
-          month,
-          status: 'pending',
-          createdOn: today(),
-        });
-      }, '請求額を追加しました');
+        result = L.setCardBill(state, card, month, amt.value, today(), newId);
+      });
+      if (result === 'duplicate') {
+        if (!confirm(`${card.name} の ${fmtMonth(month)} の請求はもう入力されています。もう 1 件追加しますか？`)) return '';
+        await commit(() => L.setCardBill(state, card, month, amt.value, today(), newId, { allowDuplicate: true }));
+      }
+      toast(result === 'replaced' ? '見込みを実際の請求額に置き換えました' : '請求額を追加しました');
     },
   });
 }
@@ -534,6 +672,7 @@ function renderHome() {
         <div>合計資産 <b>${L.fmtYen(assets)}</b></div>
         <div>支払い予定 <b>−${L.fmtYen(pendingSum).replace('-', '')}</b></div>
       </div>
+      <button class="btn receipt-btn" data-act="receipt">📷 レシートを読む</button>
     </section>
 
     <section class="card">
@@ -560,7 +699,7 @@ function renderHome() {
                 const od = L.isOverdue(p, t);
                 return `<li class="${od ? 'overdue' : ''}">
                   <div class="grow tap" data-payment="${p.id}">
-                    <div class="title">${od ? '<span class="badge danger">未確認</span> ' : ''}${esc(p.name)}</div>
+                    <div class="title">${od ? '<span class="badge danger">未確認</span> ' : ''}${p.estimate ? '<span class="badge">見込み</span> ' : ''}${esc(p.name)}</div>
                     <div class="meta">${fmtDate(p.dueDate)}・${esc(accountName(p.accountId))}</div>
                   </div>
                   <span class="amt">${L.fmtYen(p.amount)}</span>
@@ -594,6 +733,14 @@ function renderHome() {
 // ---------- 画面: 履歴 ----------
 function txRow(tx) {
   let title, sign, cls;
+  if (tx.type === 'card') {
+    const card = state.cards.find((c) => c.id === tx.cardId);
+    const meta = [`💳 ${esc(card?.name ?? 'カード')}`, tx.categoryId ? esc(categoryName(tx.categoryId)) : '', tx.memo ? esc(tx.memo) : ''].filter(Boolean).join('・');
+    return `<li class="tap" data-tx="${tx.id}">
+      <div class="grow"><div class="title">カード払い</div><div class="meta">${meta}</div></div>
+      <span class="amt muted">${L.fmtYen(tx.amount)}</span>
+    </li>`;
+  }
   if (tx.type === 'transfer') {
     title = `${esc(accountName(tx.accountId))} → ${esc(accountName(tx.toAccountId))}`;
     sign = '';
@@ -694,7 +841,7 @@ function renderSettings() {
     <section class="card">
       <h2>カード <button class="btn small" data-act="add-card">＋ 追加</button></h2>
       ${listOr(state.cards, 'まだありません', (c) => `<li class="tap" data-card="${c.id}">
-        <div class="grow"><div class="title">${esc(c.name)}</div><div class="meta">毎月${c.dueDay}日・${esc(accountName(c.accountId))}から</div></div><span>›</span></li>`)}
+        <div class="grow"><div class="title">${esc(c.name)}</div><div class="meta">${(c.closingDay ?? 31) >= 31 ? '月末' : `${c.closingDay}日`}締め・${(c.payOffset ?? 1) === 2 ? '翌々月' : '翌月'}${c.dueDay}日・${esc(accountName(c.accountId))}から</div></div><span>›</span></li>`)}
     </section>
 
     <section class="card">
@@ -789,6 +936,7 @@ function bindEvents() {
     if (d.act) {
       ({
         'add-account': () => openAccountModal(),
+        receipt: () => startReceipt(),
         'add-bill': () => openCardBillModal(),
         'add-payment': () => openPaymentModal(),
         'add-card': () => openCardModal(),

@@ -287,6 +287,15 @@ body {
 .stats small { display: block; color: var(--muted); font-size: 12px; }
 .stats b { font-variant-numeric: tabular-nums; font-size: 15px; }
 
+/* ---- レシート ---- */
+.receipt-btn { width: 100%; margin-top: 12px; font-weight: 700; }
+.hero .receipt-btn { margin-top: 14px; }
+.progress { height: 8px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+.progress > div { height: 100%; width: 0; background: var(--primary); transition: width 0.3s; }
+.chips .row-btns { margin-top: 4px; }
+.chip.on { background: var(--primary); border-color: var(--primary); color: var(--primary-text); font-weight: 700; }
+.amt.muted { color: var(--muted); }
+
 /* ---- お知らせ ---- */
 .toast {
   position: fixed;

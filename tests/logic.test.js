@@ -182,7 +182,73 @@ test('バックアップの確認', () => {
   eq(typeof L.validateState({ accounts: [] }), 'string');
 });
 
-// 結果を表示
+// ---------- カード払い ----------
+const card = { id: 'c1', name: '楽天カード', accountId: 'bank', dueDay: 27, closingDay: 31, payOffset: 1 };
+
+test('締め日から引き落としの月を決める', () => {
+  eq(L.cardBillMonth(card, '2026-12-05'), '2027-01', '月末締め翌月払い');
+  eq(L.cardBillMonth(card, '2026-12-31'), '2027-01', '締め日当日はその月の分');
+  const c15 = { ...card, closingDay: 15 };
+  eq(L.cardBillMonth(c15, '2026-12-15'), '2027-01');
+  eq(L.cardBillMonth(c15, '2026-12-16'), '2027-02', '締め日の翌日は次の締め');
+  eq(L.cardBillMonth({ ...card, payOffset: 2 }, '2026-12-05'), '2027-02', '翌々月払い');
+  eq(L.cardBillMonth({ ...card, closingDay: 30 }, '2027-02-28'), '2027-03', '2月は月末で締める');
+});
+
+test('カード払いは見込みの請求に足され、合計資産は変わらない', () => {
+  const s = setup();
+  s.cards.push(card);
+  const before = L.totalAssets(s);
+  L.addCardPurchase(s, { cardId: 'c1', amount: 1200, date: '2026-12-05', memo: 'A' }, '2026-12-05', id);
+  const r = L.addCardPurchase(s, { cardId: 'c1', amount: 800, date: '2026-12-10', memo: 'B' }, '2026-12-10', id);
+  eq(s.payments.length, 1);
+  eq(r.payment.amount, 2000);
+  eq(r.payment.estimate, true);
+  eq(r.payment.dueDate, '2027-01-27');
+  eq(r.payment.name, '楽天カード（1月引き落とし・見込み）');
+  eq(L.totalAssets(s), before);
+  eq(L.availableMoney(s), before - 2000);
+  eq(L.monthSummary(s, '2026-12').expense, 0, 'まとめには入らない');
+});
+
+test('請求額を入力すると見込みが置き換わる（二重にならない）', () => {
+  const s = setup();
+  s.cards.push(card);
+  L.addCardPurchase(s, { cardId: 'c1', amount: 2000, date: '2026-12-05' }, '2026-12-05', id);
+  eq(L.setCardBill(s, card, '2027-01', 35000, '2027-01-05', id), 'replaced');
+  eq(s.payments.length, 1);
+  eq([s.payments[0].amount, s.payments[0].estimate, s.payments[0].name], [35000, false, '楽天カード（1月引き落とし）']);
+  eq(L.setCardBill(s, card, '2027-01', 35000, '2027-01-05', id), 'duplicate', '実際の請求額は二重に入れない');
+});
+
+test('請求額が入力済みの月のカード払いは足さない', () => {
+  const s = setup();
+  s.cards.push(card);
+  L.setCardBill(s, card, '2027-01', 35000, '2026-12-01', id);
+  const r = L.addCardPurchase(s, { cardId: 'c1', amount: 999, date: '2026-12-05' }, '2026-12-05', id);
+  eq(r.added, false);
+  eq(s.payments[0].amount, 35000);
+});
+
+test('カード払いを消すと見込みから引かれ、0円になれば見込みも消える', () => {
+  const s = setup();
+  s.cards.push(card);
+  const a = L.addCardPurchase(s, { cardId: 'c1', amount: 1200, date: '2026-12-05' }, '2026-12-05', id);
+  const b = L.addCardPurchase(s, { cardId: 'c1', amount: 800, date: '2026-12-06' }, '2026-12-06', id);
+  L.deleteTransaction(s, a.tx.id);
+  eq(s.payments[0].amount, 800);
+  L.deleteTransaction(s, b.tx.id);
+  eq(s.payments.length, 0);
+});
+
+test('見込みの請求を支払い済みにすると口座から引かれる', () => {
+  const s = setup();
+  s.cards.push(card);
+  const r = L.addCardPurchase(s, { cardId: 'c1', amount: 3000, date: '2026-12-05' }, '2026-12-05', id);
+  L.payPayment(s, r.payment.id, '2027-01-27', id);
+  eq(L.accountBalance(s, 'bank'), 97000);
+});
+
 const failed = results.filter((r) => !r.ok);
 document.getElementById('summary').textContent = failed.length ? `❌ ${failed.length} 件失敗 / ${results.length} 件` : `✅ すべて成功（${results.length} 件）`;
 document.getElementById('list').innerHTML = results
