@@ -1,0 +1,858 @@
+// 画面の表示と操作をまとめたファイル
+import * as L from './logic.js';
+import { loadState, saveState, requestPersist } from './db.js';
+import { lineChart, donutChart, colorAt } from './charts.js';
+
+// ---------- 準備 ----------
+const $ = (sel, root = document) => root.querySelector(sel);
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const newId = () =>
+  globalThis.crypto?.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2);
+const today = () => L.todayStr();
+
+let state = null;
+let saveFailed = false;
+const ui = {
+  route: 'home',
+  chartRange: '1m',
+  historyMonth: L.monthOf(L.todayStr()),
+  summaryMonth: L.monthOf(L.todayStr()),
+};
+
+const TYPE_LABEL = { initial: '最初の残高', income: '入金', expense: '支出', transfer: '振替', adjust: '残高の修正' };
+const TITLES = { home: '財産ノート', history: '履歴', summary: '今月のまとめ', settings: '設定' };
+
+const accountName = (id) => state.accounts.find((a) => a.id === id)?.name ?? '(削除した口座)';
+const categoryName = (id) => state.categories.find((c) => c.id === id)?.name ?? '未分類';
+const sortedAccounts = () => [...state.accounts].sort((a, b) => a.order - b.order);
+const fmtDate = (s) => {
+  const d = L.parseDate(s);
+  return `${d.getMonth() + 1}月${d.getDate()}日(${'日月火水木金土'[d.getDay()]})`;
+};
+const fmtMonth = (m) => `${m.slice(0, 4)}年${Number(m.slice(5))}月`;
+
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toast.t);
+  toast.t = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+// 変更して保存して描き直す
+async function commit(change, msg) {
+  change();
+  try {
+    await saveState(state);
+    saveFailed = false;
+  } catch (e) {
+    console.error(e);
+    saveFailed = true;
+  }
+  render();
+  if (msg) toast(msg);
+}
+
+// ---------- 入力画面（モーダル）の共通部品 ----------
+function openModal({ title, body, submitLabel = '保存', onSubmit, onDelete, deleteLabel = '削除', onOpen }) {
+  const dlg = $('#modal');
+  dlg.innerHTML = `<form class="modal-form" novalidate>
+      <h2>${esc(title)}</h2>
+      ${body}
+      <p class="form-error" aria-live="assertive"></p>
+      <div class="modal-actions">
+        ${onDelete ? `<button type="button" class="btn danger" data-delete>${esc(deleteLabel)}</button><span class="spacer"></span>` : ''}
+        <button type="button" class="btn ghost" data-close>キャンセル</button>
+        ${onSubmit ? `<button type="submit" class="btn primary">${esc(submitLabel)}</button>` : ''}
+      </div>
+    </form>`;
+  const form = $('form', dlg);
+  const errEl = $('.form-error', dlg);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const err = await onSubmit(new FormData(form), form);
+    if (err != null) errEl.textContent = err;
+    else dlg.close();
+  });
+  $('[data-close]', dlg).onclick = () => dlg.close();
+  if (onDelete) {
+    $('[data-delete]', dlg).onclick = async () => {
+      const err = await onDelete();
+      if (err != null) errEl.textContent = err;
+      else dlg.close();
+    };
+  }
+  onOpen?.(form);
+  dlg.showModal();
+}
+
+const field = (label, inner, hint = '') =>
+  `<label class="field"><span>${esc(label)}</span>${inner}${hint ? `<small class="hint">${esc(hint)}</small>` : ''}</label>`;
+const amountInput = (name, value = '', placeholder = '0') =>
+  `<input class="amount" name="${name}" inputmode="numeric" autocomplete="off" placeholder="${placeholder}" value="${value === '' ? '' : esc(value)}">`;
+const accountSelect = (name, selected) =>
+  `<select name="${name}">${sortedAccounts()
+    .map((a) => `<option value="${a.id}" ${a.id === selected ? 'selected' : ''}>${esc(a.name)}</option>`)
+    .join('')}</select>`;
+const categorySelect = (name, kind, selected) =>
+  `<select name="${name}"><option value="">未分類</option>${state.categories
+    .filter((c) => c.kind === kind)
+    .map((c) => `<option value="${c.id}" ${c.id === selected ? 'selected' : ''}>${esc(c.name)}</option>`)
+    .join('')}</select>`;
+
+function readAmount(fd, name, { allowZero = false, allowNegative = false } = {}) {
+  const n = L.parseAmount(fd.get(name));
+  if (n === null) return { error: '金額を数字で入力してください' };
+  if (!allowNegative && n < 0) return { error: '金額はプラスの数字で入力してください' };
+  if (!allowZero && n === 0) return { error: '金額を入力してください' };
+  return { value: n };
+}
+
+function needAccount() {
+  if (state.accounts.length) return false;
+  toast('先に口座を追加してください');
+  openAccountModal();
+  return true;
+}
+
+// ---------- 入金・支出・振替の入力 ----------
+function openEntryModal(tx = null, presetType = 'expense', presetAccountId = null) {
+  if (needAccount()) return;
+  if (tx && (tx.type === 'initial' || tx.type === 'adjust')) return openSimpleTxModal(tx);
+  const type = tx?.type ?? presetType;
+  const accounts = sortedAccounts();
+  const from = tx?.accountId ?? presetAccountId ?? accounts[0].id;
+  const to = tx?.toAccountId ?? (accounts.find((a) => a.id !== from)?.id || from);
+  const linked = tx?.paymentId ? state.payments.find((p) => p.id === tx.paymentId) : null;
+
+  openModal({
+    title: tx ? '記録を編集' : '記録を追加',
+    body: `
+      <div class="seg" role="radiogroup" aria-label="種類">
+        ${['expense', 'income', 'transfer']
+          .map((t) => `<label><input type="radio" name="type" value="${t}" ${t === type ? 'checked' : ''}><span>${TYPE_LABEL[t]}</span></label>`)
+          .join('')}
+      </div>
+      ${field('金額（円）', amountInput('amount', tx?.amount ?? ''))}
+      <div data-show="expense income">${field('口座', accountSelect('accountId', from))}</div>
+      <div data-show="transfer">${field('移す元の口座', accountSelect('fromId', from))}</div>
+      <div data-show="transfer">${field('移す先の口座', accountSelect('toId', to))}</div>
+      ${field('日付', `<input type="date" name="date" value="${tx?.date ?? today()}">`)}
+      <div data-show="expense">${field('カテゴリ', categorySelect('expenseCat', 'expense', tx?.type === 'expense' ? tx.categoryId : null))}</div>
+      <div data-show="income">${field('カテゴリ', categorySelect('incomeCat', 'income', tx?.type === 'income' ? tx.categoryId : null))}</div>
+      ${field('メモ（なくてもOK）', `<input name="memo" maxlength="80" value="${esc(tx?.memo ?? '')}">`)}
+      ${linked ? `<small class="hint">「${esc(linked.name)}」の支払いの記録です。削除すると支払い予定は未払いに戻ります。</small>` : ''}
+    `,
+    onOpen(form) {
+      const sync = () => {
+        const t = form.type.value;
+        form.querySelectorAll('[data-show]').forEach((el) => el.classList.toggle('hidden', !el.dataset.show.split(' ').includes(t)));
+      };
+      form.querySelectorAll('input[name=type]').forEach((r) => r.addEventListener('change', sync));
+      sync();
+      if (!tx) setTimeout(() => form.amount.focus(), 50);
+    },
+    async onSubmit(fd) {
+      const t = fd.get('type');
+      const amt = readAmount(fd, 'amount');
+      if (amt.error) return amt.error;
+      const date = fd.get('date') || today();
+      const rec = { id: tx?.id ?? newId(), type: t, amount: amt.value, date, memo: String(fd.get('memo') || '').trim() };
+      if (tx?.paymentId) rec.paymentId = tx.paymentId;
+      if (t === 'transfer') {
+        rec.accountId = fd.get('fromId');
+        rec.toAccountId = fd.get('toId');
+        if (rec.accountId === rec.toAccountId) return '移す元と移す先に、別の口座を選んでください';
+        delete rec.paymentId;
+      } else {
+        rec.accountId = fd.get('accountId');
+        rec.categoryId = fd.get(t === 'expense' ? 'expenseCat' : 'incomeCat') || null;
+        if (t !== 'expense') delete rec.paymentId;
+      }
+      await commit(() => {
+        if (tx) {
+          // 支払い記録を支出以外に変えたら、予定を未払いに戻す
+          if (tx.paymentId && !rec.paymentId) L.deleteTransaction(state, tx.id);
+          state.transactions = state.transactions.filter((x) => x.id !== tx.id);
+        }
+        state.transactions.push(rec);
+        if (rec.paymentId) {
+          const p = state.payments.find((x) => x.id === rec.paymentId);
+          if (p) p.paidOn = rec.date;
+        }
+      }, tx ? '更新しました' : `${TYPE_LABEL[t]}を記録しました`);
+    },
+    onDelete: tx
+      ? async () => {
+          if (!confirm('この記録を削除しますか？')) return '';
+          await commit(() => L.deleteTransaction(state, tx.id), '削除しました');
+        }
+      : null,
+  });
+}
+
+// 「最初の残高」「残高の修正」の編集
+function openSimpleTxModal(tx) {
+  const isInitial = tx.type === 'initial';
+  openModal({
+    title: `${TYPE_LABEL[tx.type]}（${accountName(tx.accountId)}）`,
+    body: `
+      ${field('金額（円）', amountInput('amount', tx.amount), isInitial ? '' : 'マイナスは残高を減らした修正です')}
+      ${field('日付', `<input type="date" name="date" value="${tx.date}">`)}
+    `,
+    async onSubmit(fd) {
+      const amt = readAmount(fd, 'amount', { allowZero: isInitial, allowNegative: true });
+      if (amt.error) return amt.error;
+      await commit(() => {
+        tx.amount = amt.value;
+        tx.date = fd.get('date') || tx.date;
+      }, '更新しました');
+    },
+    onDelete: isInitial
+      ? null
+      : async () => {
+          if (!confirm('この修正を削除しますか？')) return '';
+          await commit(() => L.deleteTransaction(state, tx.id), '削除しました');
+        },
+  });
+}
+
+// ---------- 口座 ----------
+function openAccountModal(acc = null) {
+  const initial = acc ? state.transactions.find((t) => t.type === 'initial' && t.accountId === acc.id) : null;
+  const used = acc && state.transactions.some((t) => t.type !== 'initial' && (t.accountId === acc.id || t.toAccountId === acc.id));
+  const usedElsewhere =
+    acc &&
+    (state.cards.some((c) => c.accountId === acc.id) ||
+      state.recurring.some((r) => r.accountId === acc.id) ||
+      state.payments.some((p) => p.accountId === acc.id && p.status === 'pending'));
+  openModal({
+    title: acc ? '口座を編集' : '口座を追加',
+    body: `
+      ${field('名前', `<input name="name" maxlength="30" placeholder="例：〇〇銀行、お財布" value="${esc(acc?.name ?? '')}">`)}
+      <div class="seg">
+        <label><input type="radio" name="type" value="bank" ${acc?.type !== 'cash' ? 'checked' : ''}><span>銀行</span></label>
+        <label><input type="radio" name="type" value="cash" ${acc?.type === 'cash' ? 'checked' : ''}><span>現金</span></label>
+      </div>
+      ${acc ? '' : field('今の残高（円）', amountInput('initial', ''), '通帳やアプリに表示されている今の残高')}
+      ${acc ? '' : field('この残高の日付', `<input type="date" name="date" value="${today()}">`)}
+      ${acc && initial ? `<small class="hint">最初の残高は ${L.fmtYen(initial.amount)}（${fmtDate(initial.date)}）です。直すときは履歴から編集してください。</small>` : ''}
+    `,
+    async onSubmit(fd) {
+      const name = String(fd.get('name') || '').trim();
+      if (!name) return '名前を入力してください';
+      if (acc) {
+        await commit(() => {
+          acc.name = name;
+          acc.type = fd.get('type');
+        }, '更新しました');
+        return;
+      }
+      const amt = readAmount(fd, 'initial', { allowZero: true, allowNegative: true });
+      if (fd.get('initial') === '') amt.value = 0;
+      else if (amt.error) return amt.error;
+      const id = newId();
+      await commit(() => {
+        state.accounts.push({ id, name, type: fd.get('type'), order: state.accounts.length });
+        state.transactions.push({ id: newId(), type: 'initial', amount: amt.value, accountId: id, date: fd.get('date') || today(), memo: '' });
+      }, `「${name}」を追加しました`);
+    },
+    onDelete: acc
+      ? async () => {
+          if (used) return 'この口座には入金・支出の記録があるので削除できません。名前の変更はできます。';
+          if (usedElsewhere) return 'この口座はカード・毎月の支払い・支払い予定で使われているので、先にそちらを変更してください。';
+          if (!confirm(`「${acc.name}」を削除しますか？`)) return '';
+          await commit(() => {
+            state.accounts = state.accounts.filter((a) => a.id !== acc.id);
+            state.transactions = state.transactions.filter((t) => t.accountId !== acc.id);
+          }, '削除しました');
+        }
+      : null,
+  });
+}
+
+function openAccountDetail(acc) {
+  const bal = L.accountBalance(state, acc.id);
+  openModal({
+    title: acc.name,
+    body: `
+      <div class="hero"><div class="label">今の残高</div><div class="big">${L.fmtYen(bal)}</div></div>
+      ${field('通帳・アプリの実際の残高（円）', amountInput('actual', '', String(bal)), 'アプリの残高とずれているときに入力すると、差額を「残高の修正」として記録します')}
+      <div class="row-btns">
+        <button type="button" class="btn small" data-act="income">入金を記録</button>
+        <button type="button" class="btn small" data-act="expense">支出を記録</button>
+        <button type="button" class="btn small" data-act="edit">名前を編集</button>
+      </div>
+    `,
+    submitLabel: '残高を修正',
+    onOpen(form) {
+      form.querySelectorAll('[data-act]').forEach((b) =>
+        b.addEventListener('click', () => {
+          const act = b.dataset.act;
+          $('#modal').close();
+          if (act === 'edit') openAccountModal(acc);
+          else openEntryModal(null, act, acc.id);
+        })
+      );
+    },
+    async onSubmit(fd) {
+      const amt = readAmount(fd, 'actual', { allowZero: true, allowNegative: true });
+      if (amt.error) return amt.error;
+      if (amt.value === bal) return 'アプリの残高と同じなので、修正の必要はありません';
+      await commit(() => L.adjustBalance(state, acc.id, amt.value, today(), newId), '残高を修正しました');
+    },
+  });
+}
+
+// ---------- カード・支払い予定 ----------
+function openCardModal(card = null) {
+  if (needAccount()) return;
+  openModal({
+    title: card ? 'カードを編集' : 'カードを追加',
+    body: `
+      ${field('カードの名前', `<input name="name" maxlength="30" placeholder="例：〇〇カード" value="${esc(card?.name ?? '')}">`)}
+      ${field('引き落とし口座', accountSelect('accountId', card?.accountId))}
+      ${field('毎月の引き落とし日', `<input name="dueDay" type="number" min="1" max="31" inputmode="numeric" value="${card?.dueDay ?? 27}">`, '月末なら 31 にしてください')}
+    `,
+    async onSubmit(fd) {
+      const name = String(fd.get('name') || '').trim();
+      const dueDay = Number(fd.get('dueDay'));
+      if (!name) return '名前を入力してください';
+      if (!Number.isInteger(dueDay) || dueDay < 1 || dueDay > 31) return '引き落とし日は 1〜31 で入力してください';
+      await commit(() => {
+        if (card) Object.assign(card, { name, accountId: fd.get('accountId'), dueDay });
+        else state.cards.push({ id: newId(), name, accountId: fd.get('accountId'), dueDay });
+      }, card ? '更新しました' : `「${name}」を追加しました`);
+    },
+    onDelete: card
+      ? async () => {
+          if (!confirm(`「${card.name}」を削除しますか？（これまでの請求の記録は残ります）`)) return '';
+          await commit(() => (state.cards = state.cards.filter((c) => c.id !== card.id)), '削除しました');
+        }
+      : null,
+  });
+}
+
+function openCardBillModal() {
+  if (!state.cards.length) {
+    toast('先にカードを登録してください');
+    return openCardModal();
+  }
+  const thisMonth = L.monthOf(today());
+  openModal({
+    title: 'カードの請求額を入力',
+    body: `
+      ${field('カード', `<select name="cardId">${state.cards.map((c) => `<option value="${c.id}">${esc(c.name)}</option>`).join('')}</select>`)}
+      ${field('引き落としの月', `<input type="month" name="month" value="${thisMonth}">`)}
+      ${field('請求額（円）', amountInput('amount'))}
+      <small class="hint" data-due></small>
+    `,
+    onOpen(form) {
+      const upd = () => {
+        const c = state.cards.find((x) => x.id === form.cardId.value);
+        const m = form.month.value || thisMonth;
+        $('[data-due]', form).textContent = c ? `${fmtDate(L.dueDateFor(m, c.dueDay))}に「${accountName(c.accountId)}」から引き落とし` : '';
+      };
+      form.cardId.addEventListener('change', upd);
+      form.month.addEventListener('change', upd);
+      upd();
+    },
+    async onSubmit(fd) {
+      const amt = readAmount(fd, 'amount');
+      if (amt.error) return amt.error;
+      const card = state.cards.find((c) => c.id === fd.get('cardId'));
+      const month = fd.get('month') || thisMonth;
+      const dup = state.payments.find((p) => p.cardId === card.id && p.month === month);
+      if (dup && !confirm(`${card.name} の ${fmtMonth(month)} の請求はもう入力されています。もう 1 件追加しますか？`)) return '';
+      await commit(() => {
+        state.payments.push({
+          id: newId(),
+          name: `${card.name}（${Number(month.slice(5))}月引き落とし）`,
+          amount: amt.value,
+          accountId: card.accountId,
+          dueDate: L.dueDateFor(month, card.dueDay),
+          categoryId: L.findCategoryByName(state, 'カード支払い')?.id ?? null,
+          cardId: card.id,
+          month,
+          status: 'pending',
+          createdOn: today(),
+        });
+      }, '請求額を追加しました');
+    },
+  });
+}
+
+function openPaymentModal(p = null) {
+  if (needAccount()) return;
+  const isPaid = p?.status === 'paid';
+  openModal({
+    title: p ? '支払い予定を編集' : '支払い予定を追加',
+    body: `
+      ${field('名前', `<input name="name" maxlength="40" placeholder="例：家賃、スマホ代" value="${esc(p?.name ?? '')}">`)}
+      ${field('金額（円）', amountInput('amount', p?.amount ?? ''))}
+      ${field('払う口座', accountSelect('accountId', p?.accountId))}
+      ${field('引き落とし日', `<input type="date" name="dueDate" value="${p?.dueDate ?? today()}">`)}
+      ${field('カテゴリ', categorySelect('categoryId', 'expense', p?.categoryId ?? L.findCategoryByName(state, '固定費')?.id))}
+      ${p?.recurringId ? '<small class="hint">毎月の支払いから自動で作られた予定です。ここで変えても、来月以降の金額は変わりません（設定から変更できます）。</small>' : ''}
+      ${isPaid ? '<small class="hint">支払い済みです。未払いに戻すには、履歴からこの支払いの記録を削除してください。</small>' : ''}
+    `,
+    async onSubmit(fd) {
+      const name = String(fd.get('name') || '').trim();
+      if (!name) return '名前を入力してください';
+      const amt = readAmount(fd, 'amount');
+      if (amt.error) return amt.error;
+      const vals = {
+        name,
+        amount: amt.value,
+        accountId: fd.get('accountId'),
+        dueDate: fd.get('dueDate') || today(),
+        categoryId: fd.get('categoryId') || null,
+      };
+      await commit(() => {
+        if (p) {
+          Object.assign(p, vals);
+          // 支払い済みなら、その支出の記録も合わせて直す
+          const tx = p.paidTxId && state.transactions.find((t) => t.id === p.paidTxId);
+          if (tx) Object.assign(tx, { amount: vals.amount, accountId: vals.accountId, categoryId: vals.categoryId, memo: vals.name });
+        } else state.payments.push({ id: newId(), ...vals, status: 'pending', createdOn: today() });
+      }, p ? '更新しました' : '支払い予定を追加しました');
+    },
+    onDelete:
+      p && !isPaid
+        ? async () => {
+            if (!confirm(`「${p.name}」の予定を削除しますか？`)) return '';
+            await commit(() => (state.payments = state.payments.filter((x) => x.id !== p.id)), '削除しました');
+          }
+        : null,
+  });
+}
+
+function openRecurringModal(r = null) {
+  if (needAccount()) return;
+  openModal({
+    title: r ? '毎月の支払いを編集' : '毎月の支払いを追加',
+    body: `
+      ${field('名前', `<input name="name" maxlength="40" placeholder="例：家賃、サブスク" value="${esc(r?.name ?? '')}">`)}
+      ${field('毎月の金額（円）', amountInput('amount', r?.amount ?? ''))}
+      ${field('払う口座', accountSelect('accountId', r?.accountId))}
+      ${field('毎月の引き落とし日', `<input name="day" type="number" min="1" max="31" inputmode="numeric" value="${r?.day ?? 27}">`, '月末なら 31 にしてください')}
+      ${field('カテゴリ', categorySelect('categoryId', 'expense', r?.categoryId ?? L.findCategoryByName(state, '固定費')?.id))}
+      ${r ? '' : field('いつの分から', `<input type="month" name="startMonth" value="${L.monthOf(today())}">`)}
+      ${r ? `<label class="field"><span>状態</span><select name="active"><option value="1" ${r.active ? 'selected' : ''}>続ける</option><option value="0" ${r.active ? '' : 'selected'}>止める（解約した）</option></select></label>` : ''}
+      ${r ? '<small class="hint">金額などの変更は、来月以降の予定から反映されます。</small>' : ''}
+    `,
+    async onSubmit(fd) {
+      const name = String(fd.get('name') || '').trim();
+      if (!name) return '名前を入力してください';
+      const amt = readAmount(fd, 'amount');
+      if (amt.error) return amt.error;
+      const day = Number(fd.get('day'));
+      if (!Number.isInteger(day) || day < 1 || day > 31) return '引き落とし日は 1〜31 で入力してください';
+      const vals = { name, amount: amt.value, accountId: fd.get('accountId'), day, categoryId: fd.get('categoryId') || null };
+      await commit(() => {
+        if (r) {
+          const wasActive = r.active;
+          Object.assign(r, vals, { active: fd.get('active') === '1' });
+          // 止めていた間の月は作らない
+          if (!wasActive && r.active) {
+            const thisMonth = L.monthOf(today());
+            for (let m = r.startMonth; m < thisMonth; m = L.addMonths(m, 1)) if (!r.generated.includes(m)) r.generated.push(m);
+          }
+        } else {
+          state.recurring.push({ id: newId(), ...vals, startMonth: fd.get('startMonth') || L.monthOf(today()), active: true, generated: [], createdOn: today() });
+        }
+        L.generateRecurring(state, today(), newId);
+      }, r ? '更新しました' : `「${name}」を毎月の支払いに追加しました`);
+    },
+    onDelete: r
+      ? async () => {
+          if (!confirm(`「${r.name}」を削除しますか？（作られた予定や支払いの記録は残ります）`)) return '';
+          await commit(() => (state.recurring = state.recurring.filter((x) => x.id !== r.id)), '削除しました');
+        }
+      : null,
+  });
+}
+
+function openCategoryModal(cat = null, kind = 'expense') {
+  openModal({
+    title: cat ? 'カテゴリを編集' : 'カテゴリを追加',
+    body: `
+      ${field('名前', `<input name="name" maxlength="20" value="${esc(cat?.name ?? '')}">`)}
+      ${cat ? '' : `<div class="seg">
+        <label><input type="radio" name="kind" value="expense" ${kind === 'expense' ? 'checked' : ''}><span>支出</span></label>
+        <label><input type="radio" name="kind" value="income" ${kind === 'income' ? 'checked' : ''}><span>入金</span></label>
+      </div>`}
+    `,
+    async onSubmit(fd) {
+      const name = String(fd.get('name') || '').trim();
+      if (!name) return '名前を入力してください';
+      await commit(() => {
+        if (cat) cat.name = name;
+        else state.categories.push({ id: newId(), name, kind: fd.get('kind') });
+      }, cat ? '更新しました' : '追加しました');
+    },
+    onDelete: cat
+      ? async () => {
+          if (!confirm(`「${cat.name}」を削除しますか？このカテゴリの記録は「未分類」になります。`)) return '';
+          await commit(() => (state.categories = state.categories.filter((c) => c.id !== cat.id)), '削除しました');
+        }
+      : null,
+  });
+}
+
+// ---------- 画面: ホーム ----------
+function renderHome() {
+  const t = today();
+  if (!state.accounts.length) {
+    return `<div class="card">
+      <h2>はじめに</h2>
+      <p>まずは銀行口座やお財布を登録しましょう。今の残高を入れると、そこから記録が始まります。</p>
+      <button class="btn primary" data-act="add-account">口座を追加する</button>
+    </div>`;
+  }
+  const assets = L.totalAssets(state);
+  const pending = L.pendingPayments(state);
+  const pendingSum = L.pendingTotal(state);
+  const overdue = pending.filter((p) => L.isOverdue(p, t));
+  const accounts = sortedAccounts();
+
+  const last = state.meta?.lastBackup;
+  const backupOld = state.transactions.length > 5 && (!last || L.addDays(last, 30) < t);
+
+  const series = L.dailySeries(state, L.rangeStart(t, ui.chartRange), t);
+
+  return `
+    ${saveFailed ? '<div class="notice">保存できませんでした。ブラウザの設定（プライベートモードなど）を確認してください。</div>' : ''}
+    ${overdue.length ? `<div class="notice">引き落とし日を過ぎた支払いが ${overdue.length} 件あります。払えていたら「支払い済み」を押してください。</div>` : ''}
+    ${backupOld ? '<div class="notice soft">しばらくバックアップしていません。<a href="#settings">設定</a>からバックアップを書き出しておくと安心です。</div>' : ''}
+
+    <section class="card hero">
+      <div class="label">使えるお金</div>
+      <div class="big">${L.fmtYen(assets - pendingSum)}</div>
+      <div class="sub">
+        <div>合計資産 <b>${L.fmtYen(assets)}</b></div>
+        <div>支払い予定 <b>−${L.fmtYen(pendingSum).replace('-', '')}</b></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>口座 <button class="btn small" data-act="add-account">＋ 追加</button></h2>
+      <ul class="list">
+        ${accounts
+          .map(
+            (a) => `<li class="tap" data-account="${a.id}">
+              <span>${a.type === 'cash' ? '👛' : '🏦'}</span>
+              <div class="grow"><div class="title">${esc(a.name)}</div></div>
+              <span class="amt">${L.fmtYen(L.accountBalance(state, a.id))}</span>
+            </li>`
+          )
+          .join('')}
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>支払い予定</h2>
+      ${
+        pending.length
+          ? `<ul class="list">${pending
+              .map((p) => {
+                const od = L.isOverdue(p, t);
+                return `<li class="${od ? 'overdue' : ''}">
+                  <div class="grow tap" data-payment="${p.id}">
+                    <div class="title">${od ? '<span class="badge danger">未確認</span> ' : ''}${esc(p.name)}</div>
+                    <div class="meta">${fmtDate(p.dueDate)}・${esc(accountName(p.accountId))}</div>
+                  </div>
+                  <span class="amt">${L.fmtYen(p.amount)}</span>
+                  <button class="btn small" data-pay="${p.id}">支払い済み</button>
+                </li>`;
+              })
+              .join('')}</ul>`
+          : '<div class="empty">まだ払っていない予定はありません</div>'
+      }
+      <div class="row-btns">
+        <button class="btn small" data-act="add-bill">＋ カードの請求額</button>
+        <button class="btn small" data-act="add-payment">＋ その他の支払い予定</button>
+      </div>
+    </section>
+
+    <section class="card chart">
+      <h2>資産の推移
+        <span class="seg" style="width:170px">
+          ${['1m', '3m', '1y'].map((r) => `<button data-range="${r}" class="${ui.chartRange === r ? 'on' : ''}">${{ '1m': '1か月', '3m': '3か月', '1y': '1年' }[r]}</button>`).join('')}
+        </span>
+      </h2>
+      ${lineChart(series)}
+      <div class="legend">
+        <span><i style="background:var(--line-assets)"></i>合計資産</span>
+        <span><i style="background:var(--line-available)"></i>使えるお金</span>
+      </div>
+    </section>
+  `;
+}
+
+// ---------- 画面: 履歴 ----------
+function txRow(tx) {
+  let title, sign, cls;
+  if (tx.type === 'transfer') {
+    title = `${esc(accountName(tx.accountId))} → ${esc(accountName(tx.toAccountId))}`;
+    sign = '';
+    cls = '';
+  } else {
+    const signed = L.txTotalEffect(tx);
+    title = tx.type === 'income' || tx.type === 'expense' ? esc(categoryName(tx.categoryId)) : TYPE_LABEL[tx.type];
+    sign = signed >= 0 ? '+' : '−';
+    cls = signed >= 0 ? 'plus' : 'minus';
+  }
+  const meta = [tx.type === 'transfer' ? '振替' : esc(accountName(tx.accountId)), tx.memo ? esc(tx.memo) : ''].filter(Boolean).join('・');
+  return `<li class="tap" data-tx="${tx.id}">
+    <div class="grow"><div class="title">${title}</div><div class="meta">${meta}</div></div>
+    <span class="amt ${cls}">${sign}${L.fmtYen(Math.abs(tx.amount))}</span>
+  </li>`;
+}
+
+function renderHistory() {
+  const m = ui.historyMonth;
+  const txs = state.transactions
+    .filter((t) => L.monthOf(t.date) === m)
+    .sort((a, b) => b.date.localeCompare(a.date));
+  const groups = new Map();
+  for (const t of txs) {
+    if (!groups.has(t.date)) groups.set(t.date, []);
+    groups.get(t.date).push(t);
+  }
+  return `
+    <div class="month-nav">
+      <button class="btn small" data-month="history:-1">‹ 前の月</button>
+      <b>${fmtMonth(m)}</b>
+      <button class="btn small" data-month="history:1">次の月 ›</button>
+    </div>
+    ${
+      groups.size
+        ? [...groups.entries()]
+            .map(([d, list]) => `<div class="date-head">${fmtDate(d)}</div><div class="card" style="padding:4px 16px"><ul class="list">${list.map(txRow).join('')}</ul></div>`)
+            .join('')
+        : '<div class="card empty">この月の記録はありません</div>'
+    }
+  `;
+}
+
+// ---------- 画面: 今月のまとめ ----------
+function renderSummary() {
+  const m = ui.summaryMonth;
+  const s = L.monthSummary(state, m);
+  const items = s.byCategory.map((c, i) => ({ ...c, color: colorAt(i) }));
+  return `
+    <div class="month-nav">
+      <button class="btn small" data-month="summary:-1">‹ 前の月</button>
+      <b>${fmtMonth(m)}</b>
+      <button class="btn small" data-month="summary:1">次の月 ›</button>
+    </div>
+    <div class="card">
+      <div class="stats">
+        <div><small>入金</small><b class="amt plus">${L.fmtYen(s.income)}</b></div>
+        <div><small>支出</small><b class="amt minus">${L.fmtYen(s.expense)}</b></div>
+        <div><small>差し引き</small><b>${L.fmtYen(s.income - s.expense)}</b></div>
+      </div>
+      <small class="hint" style="display:block;margin-top:8px;color:var(--muted)">振替と最初の残高・残高の修正は含みません</small>
+    </div>
+    <div class="card">
+      <h2>カテゴリ別の支出</h2>
+      ${
+        items.length
+          ? `<div class="donut-wrap">${donutChart(items, L.fmtYen(s.expense))}</div>
+             <ul class="list">${items
+               .map(
+                 (c) => `<li><span class="dot" style="background:${c.color}"></span>
+                   <div class="grow"><div class="title">${esc(c.name)}</div></div>
+                   <span class="meta">${Math.round((c.total / s.expense) * 100)}%</span>
+                   <span class="amt">${L.fmtYen(c.total)}</span></li>`
+               )
+               .join('')}</ul>`
+          : '<div class="empty">この月の支出はまだありません</div>'
+      }
+    </div>
+  `;
+}
+
+// ---------- 画面: 設定 ----------
+function renderSettings() {
+  const listOr = (arr, empty, fn) => (arr.length ? `<ul class="list">${arr.map(fn).join('')}</ul>` : `<div class="empty">${empty}</div>`);
+  const cats = (kind) =>
+    state.categories
+      .filter((c) => c.kind === kind)
+      .map((c) => `<button class="btn small" data-category="${c.id}">${esc(c.name)}</button>`)
+      .join('');
+  const last = state.meta?.lastBackup;
+  return `
+    <section class="card">
+      <h2>口座 <button class="btn small" data-act="add-account">＋ 追加</button></h2>
+      ${listOr(sortedAccounts(), 'まだありません', (a) => `<li class="tap" data-edit-account="${a.id}">
+        <div class="grow"><div class="title">${esc(a.name)}</div><div class="meta">${a.type === 'cash' ? '現金' : '銀行'}</div></div><span>›</span></li>`)}
+    </section>
+
+    <section class="card">
+      <h2>カード <button class="btn small" data-act="add-card">＋ 追加</button></h2>
+      ${listOr(state.cards, 'まだありません', (c) => `<li class="tap" data-card="${c.id}">
+        <div class="grow"><div class="title">${esc(c.name)}</div><div class="meta">毎月${c.dueDay}日・${esc(accountName(c.accountId))}から</div></div><span>›</span></li>`)}
+    </section>
+
+    <section class="card">
+      <h2>毎月の支払い <button class="btn small" data-act="add-recurring">＋ 追加</button></h2>
+      ${listOr(state.recurring, '家賃やサブスクなど、毎月同じ額の支払いを登録できます', (r) => `<li class="tap" data-recurring="${r.id}">
+        <div class="grow"><div class="title">${esc(r.name)} ${r.active ? '' : '<span class="badge">停止中</span>'}</div>
+        <div class="meta">毎月${r.day}日・${esc(accountName(r.accountId))}</div></div>
+        <span class="amt">${L.fmtYen(r.amount)}</span></li>`)}
+    </section>
+
+    <section class="card">
+      <h2>カテゴリ</h2>
+      <div class="meta" style="color:var(--muted);font-size:13px">支出</div>
+      <div class="row-btns">${cats('expense')}<button class="btn small" data-act="add-cat-expense">＋</button></div>
+      <div class="meta" style="color:var(--muted);font-size:13px;margin-top:12px">入金</div>
+      <div class="row-btns">${cats('income')}<button class="btn small" data-act="add-cat-income">＋</button></div>
+    </section>
+
+    <section class="card">
+      <h2>バックアップ</h2>
+      <p style="margin:0 0 4px">データはこの端末のブラウザの中だけに保存されています。ブラウザのデータを消すと記録も消えるので、ときどきファイルに書き出しておいてください。</p>
+      <div class="meta" style="color:var(--muted);font-size:13px">最後に書き出した日：${last ? fmtDate(last) : 'まだありません'}</div>
+      <div class="row-btns">
+        <button class="btn primary" data-act="export">バックアップを書き出す</button>
+        <label class="btn">バックアップを読み込む<input type="file" accept="application/json,.json" data-import hidden></label>
+      </div>
+    </section>
+
+    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v1</p>
+  `;
+}
+
+// ---------- バックアップ ----------
+async function exportBackup() {
+  await commit(() => {
+    state.meta ||= {};
+    state.meta.lastBackup = today();
+  });
+  const data = JSON.stringify({ app: 'zaisan-note', version: L.STATE_VERSION, exportedAt: new Date().toISOString(), state }, null, 2);
+  const blob = new Blob([data], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `zaisan-backup-${today()}.json`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast('バックアップを書き出しました');
+}
+
+async function importBackup(file) {
+  try {
+    const obj = JSON.parse(await file.text());
+    const s = obj?.state ?? obj;
+    const err = L.validateState(s);
+    if (err) return alert(`このファイルは読み込めません：${err}`);
+    if (!confirm(`今のデータを、このバックアップ（記録 ${s.transactions.length} 件）で置き換えます。よろしいですか？`)) return;
+    await commit(() => {
+      state = { ...L.defaultState(newId), ...s, meta: s.meta ?? {} };
+      L.generateRecurring(state, today(), newId);
+    }, 'バックアップを読み込みました');
+  } catch (e) {
+    console.error(e);
+    alert('このファイルは読み込めません（JSON 形式ではありません）');
+  }
+}
+
+// ---------- 描画と操作の受け付け ----------
+function render() {
+  $('#page-title').textContent = TITLES[ui.route];
+  document.querySelectorAll('.tabbar a').forEach((a) => a.classList.toggle('on', a.dataset.route === ui.route));
+  const view = { home: renderHome, history: renderHistory, summary: renderSummary, settings: renderSettings }[ui.route];
+  $('#view').innerHTML = view();
+}
+
+function onRoute() {
+  const r = location.hash.replace('#', '') || 'home';
+  ui.route = TITLES[r] ? r : 'home';
+  render();
+  window.scrollTo(0, 0);
+}
+
+function bindEvents() {
+  $('#fab').addEventListener('click', () => openEntryModal());
+  window.addEventListener('hashchange', onRoute);
+
+  $('#view').addEventListener('click', async (e) => {
+    const el = e.target.closest('[data-act],[data-account],[data-edit-account],[data-payment],[data-pay],[data-range],[data-tx],[data-month],[data-card],[data-recurring],[data-category]');
+    if (!el) return;
+    const d = el.dataset;
+    if (d.act) {
+      ({
+        'add-account': () => openAccountModal(),
+        'add-bill': () => openCardBillModal(),
+        'add-payment': () => openPaymentModal(),
+        'add-card': () => openCardModal(),
+        'add-recurring': () => openRecurringModal(),
+        'add-cat-expense': () => openCategoryModal(null, 'expense'),
+        'add-cat-income': () => openCategoryModal(null, 'income'),
+        export: () => exportBackup(),
+      })[d.act]?.();
+    } else if (d.account) openAccountDetail(state.accounts.find((a) => a.id === d.account));
+    else if (d.editAccount) openAccountModal(state.accounts.find((a) => a.id === d.editAccount));
+    else if (d.pay) {
+      const p = state.payments.find((x) => x.id === d.pay);
+      if (confirm(`「${p.name}」${L.fmtYen(p.amount)} を「${accountName(p.accountId)}」から支払い済みにしますか？`)) {
+        await commit(() => L.payPayment(state, p.id, today(), newId), '支払い済みにしました');
+      }
+    } else if (d.payment) openPaymentModal(state.payments.find((x) => x.id === d.payment));
+    else if (d.range) {
+      ui.chartRange = d.range;
+      render();
+    } else if (d.tx) openEntryModal(state.transactions.find((t) => t.id === d.tx));
+    else if (d.month) {
+      const [which, delta] = d.month.split(':');
+      ui[`${which}Month`] = L.addMonths(ui[`${which}Month`], Number(delta));
+      render();
+    } else if (d.card) openCardModal(state.cards.find((c) => c.id === d.card));
+    else if (d.recurring) openRecurringModal(state.recurring.find((r) => r.id === d.recurring));
+    else if (d.category) openCategoryModal(state.categories.find((c) => c.id === d.category));
+  });
+
+  $('#view').addEventListener('change', (e) => {
+    if (e.target.matches('[data-import]') && e.target.files[0]) {
+      importBackup(e.target.files[0]);
+      e.target.value = '';
+    }
+  });
+
+  // 日付が変わったまま開きっぱなしでも、戻ってきたら毎月の支払いを作り直す
+  document.addEventListener('visibilitychange', async () => {
+    if (document.visibilityState === 'visible' && state && L.generateRecurring(state, today(), newId)) await commit(() => {});
+  });
+}
+
+async function init() {
+  try {
+    state = await loadState();
+  } catch (e) {
+    console.error(e);
+    saveFailed = true;
+  }
+  if (!state) {
+    state = L.defaultState(newId);
+    try {
+      await saveState(state);
+    } catch {
+      saveFailed = true;
+    }
+  }
+  if (L.generateRecurring(state, today(), newId)) await saveState(state).catch(() => (saveFailed = true));
+  bindEvents();
+  onRoute();
+  requestPersist();
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('sw.js').catch((e) => console.warn('service worker', e));
+  }
+}
+
+init();

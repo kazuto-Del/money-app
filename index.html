@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>財産ノート</title>
+  <meta name="description" content="自分の財産を手入力で管理する家計アプリ">
+  <meta name="theme-color" content="#0f766e">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="財産ノート">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1 id="page-title">財産ノート</h1>
+  </header>
+
+  <main id="view" class="view" aria-live="polite"></main>
+
+  <button id="fab" class="fab" type="button" aria-label="記録を追加">＋</button>
+
+  <nav class="tabbar" aria-label="画面の切り替え">
+    <a href="#home" data-route="home"><span class="ico">🏠</span>ホーム</a>
+    <a href="#history" data-route="history"><span class="ico">📒</span>履歴</a>
+    <a href="#summary" data-route="summary"><span class="ico">📊</span>まとめ</a>
+    <a href="#settings" data-route="settings"><span class="ico">⚙️</span>設定</a>
+  </nav>
+
+  <dialog id="modal" class="modal"></dialog>
+  <div id="toast" class="toast" role="status"></div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>

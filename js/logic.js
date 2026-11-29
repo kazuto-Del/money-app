@@ -1,0 +1,314 @@
+// 計算のルールをまとめたファイル（画面には関係しない純粋な計算だけ）
+// state の形:
+// {
+//   version: 1,
+//   accounts:     [{ id, name, type: 'bank'|'cash', order }],
+//   categories:   [{ id, name, kind: 'expense'|'income' }],
+//   transactions: [{ id, type: 'initial'|'income'|'expense'|'transfer'|'adjust',
+//                    amount, accountId, toAccountId?, date, categoryId?, memo?, paymentId? }],
+//   cards:        [{ id, name, accountId, dueDay }],
+//   recurring:    [{ id, name, amount, accountId, day, categoryId, startMonth, active, generated: ['YYYY-MM'], createdOn }],
+//   payments:     [{ id, name, amount, accountId, dueDate, categoryId, cardId?, recurringId?, month?,
+//                    status: 'pending'|'paid', createdOn, paidOn?, paidTxId? }],
+//   meta:         { lastBackup? }
+// }
+// 金額はすべて円の整数。日付はすべて 'YYYY-MM-DD' の文字列（端末の現地時間）。
+
+export const STATE_VERSION = 1;
+
+// ---------- 日付 ----------
+const pad = (n) => String(n).padStart(2, '0');
+
+export function todayStr(d = new Date()) {
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+export function parseDate(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+export function addDays(s, n) {
+  const d = parseDate(s);
+  d.setDate(d.getDate() + n);
+  return todayStr(d);
+}
+
+export function monthOf(s) {
+  return s.slice(0, 7);
+}
+
+export function addMonths(month, n) {
+  const [y, m] = month.split('-').map(Number);
+  const d = new Date(y, m - 1 + n, 1);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+}
+
+export function daysInMonth(month) {
+  const [y, m] = month.split('-').map(Number);
+  return new Date(y, m, 0).getDate();
+}
+
+// 引き落とし日が 31 日でも、2 月なら 28/29 日に丸める
+export function dueDateFor(month, day) {
+  return `${month}-${pad(Math.min(day, daysInMonth(month)))}`;
+}
+
+// ---------- 表示用 ----------
+export function fmtYen(n) {
+  return (n < 0 ? '-' : '') + '¥' + Math.abs(n).toLocaleString('ja-JP');
+}
+
+// "1,234" や "１２３４" のような入力を整数にする。不正なら null
+export function parseAmount(input) {
+  if (input == null) return null;
+  const s = String(input)
+    .replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/[,，\s円¥￥]/g, '')
+    .replace(/^[−ー－]/, '-');
+  if (!/^-?\d+$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) ? n : null;
+}
+
+// ---------- 初期状態 ----------
+export const DEFAULT_CATEGORIES = [
+  ['食費', 'expense'], ['日用品', 'expense'], ['交通費', 'expense'], ['娯楽', 'expense'],
+  ['交際費', 'expense'], ['衣服', 'expense'], ['医療', 'expense'], ['固定費', 'expense'],
+  ['カード支払い', 'expense'], ['その他', 'expense'],
+  ['給料', 'income'], ['お小遣い', 'income'], ['その他収入', 'income'],
+];
+
+export function defaultState(newId) {
+  return {
+    version: STATE_VERSION,
+    accounts: [],
+    categories: DEFAULT_CATEGORIES.map(([name, kind]) => ({ id: newId(), name, kind })),
+    transactions: [],
+    cards: [],
+    recurring: [],
+    payments: [],
+    meta: {},
+  };
+}
+
+export function findCategoryByName(state, name) {
+  return state.categories.find((c) => c.name === name) || null;
+}
+
+// ---------- 残高 ----------
+// 1 件の記録が、ある口座の残高をいくら動かすか
+export function txEffect(tx, accountId) {
+  switch (tx.type) {
+    case 'initial':
+    case 'income':
+    case 'adjust': // adjust はマイナスもありうる
+      return tx.accountId === accountId ? tx.amount : 0;
+    case 'expense':
+      return tx.accountId === accountId ? -tx.amount : 0;
+    case 'transfer': {
+      let e = 0;
+      if (tx.accountId === accountId) e -= tx.amount;
+      if (tx.toAccountId === accountId) e += tx.amount;
+      return e;
+    }
+    default:
+      return 0;
+  }
+}
+
+// 1 件の記録が、合計資産をいくら動かすか（振替は 0）
+export function txTotalEffect(tx) {
+  switch (tx.type) {
+    case 'initial':
+    case 'income':
+    case 'adjust':
+      return tx.amount;
+    case 'expense':
+      return -tx.amount;
+    default:
+      return 0;
+  }
+}
+
+export function accountBalance(state, accountId, asOf = null) {
+  let sum = 0;
+  for (const tx of state.transactions) {
+    if (asOf && tx.date > asOf) continue;
+    sum += txEffect(tx, accountId);
+  }
+  return sum;
+}
+
+export function totalAssets(state, asOf = null) {
+  let sum = 0;
+  for (const tx of state.transactions) {
+    if (asOf && tx.date > asOf) continue;
+    sum += txTotalEffect(tx);
+  }
+  return sum;
+}
+
+// ---------- 支払い予定 ----------
+export function pendingPayments(state) {
+  return state.payments
+    .filter((p) => p.status === 'pending')
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate));
+}
+
+export function isOverdue(payment, today) {
+  return payment.status === 'pending' && payment.dueDate < today;
+}
+
+export function pendingTotal(state) {
+  return pendingPayments(state).reduce((s, p) => s + p.amount, 0);
+}
+
+// ある日の時点で「まだ払っていなかった」予定の合計（グラフ用）
+export function outstandingAt(state, date) {
+  let sum = 0;
+  for (const p of state.payments) {
+    if (p.createdOn > date) continue;
+    if (p.status === 'pending' || (p.paidOn && p.paidOn > date)) sum += p.amount;
+  }
+  return sum;
+}
+
+// 使えるお金 = 合計資産 − 未払いの予定
+export function availableMoney(state) {
+  return totalAssets(state) - pendingTotal(state);
+}
+
+// 支払い済みにする。早めに払えば今日、期限を過ぎていれば引き落とし日の日付で記録する
+export function payPayment(state, paymentId, today, newId) {
+  const p = state.payments.find((x) => x.id === paymentId);
+  if (!p || p.status !== 'pending') return null;
+  const date = p.dueDate < today ? p.dueDate : today;
+  const tx = {
+    id: newId(),
+    type: 'expense',
+    amount: p.amount,
+    accountId: p.accountId,
+    date,
+    categoryId: p.categoryId ?? null,
+    memo: p.name,
+    paymentId: p.id,
+  };
+  state.transactions.push(tx);
+  p.status = 'paid';
+  p.paidOn = date;
+  p.paidTxId = tx.id;
+  return tx;
+}
+
+// 支払いの記録を消したら、予定を「未払い」に戻す
+export function deleteTransaction(state, txId) {
+  const tx = state.transactions.find((t) => t.id === txId);
+  if (!tx) return;
+  state.transactions = state.transactions.filter((t) => t.id !== txId);
+  if (tx.paymentId) {
+    const p = state.payments.find((x) => x.id === tx.paymentId);
+    if (p) {
+      p.status = 'pending';
+      delete p.paidOn;
+      delete p.paidTxId;
+    }
+  }
+}
+
+// 毎月くり返しの支払いから、まだ作っていない月の予定を作る（今月分まで）
+// 一度作った月は generated に記録するので、予定を消しても作り直されない
+export function generateRecurring(state, today, newId) {
+  const thisMonth = monthOf(today);
+  let changed = false;
+  for (const r of state.recurring) {
+    if (!r.active) continue;
+    r.generated ||= [];
+    for (let m = r.startMonth; m <= thisMonth; m = addMonths(m, 1)) {
+      if (r.generated.includes(m)) continue;
+      const firstDay = `${m}-01`;
+      state.payments.push({
+        id: newId(),
+        name: r.name,
+        amount: r.amount,
+        accountId: r.accountId,
+        dueDate: dueDateFor(m, r.day),
+        categoryId: r.categoryId ?? null,
+        recurringId: r.id,
+        month: m,
+        status: 'pending',
+        createdOn: r.createdOn > firstDay ? r.createdOn : firstDay,
+      });
+      r.generated.push(m);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+// 残高を通帳に合わせる。差額を「調整」として記録する
+export function adjustBalance(state, accountId, actual, date, newId) {
+  const diff = actual - accountBalance(state, accountId);
+  if (diff === 0) return null;
+  const tx = { id: newId(), type: 'adjust', amount: diff, accountId, date, memo: '残高を修正' };
+  state.transactions.push(tx);
+  return tx;
+}
+
+// ---------- グラフ ----------
+// from〜to の毎日について { date, assets, available } を返す
+export function dailySeries(state, from, to) {
+  const txs = [...state.transactions].sort((a, b) => a.date.localeCompare(b.date));
+  let i = 0;
+  let assets = 0;
+  while (i < txs.length && txs[i].date < from) assets += txTotalEffect(txs[i++]);
+  const out = [];
+  for (let d = from; d <= to; d = addDays(d, 1)) {
+    while (i < txs.length && txs[i].date <= d) assets += txTotalEffect(txs[i++]);
+    out.push({ date: d, assets, available: assets - outstandingAt(state, d) });
+  }
+  return out;
+}
+
+export function rangeStart(today, range) {
+  if (range === '1y') return addDays(today, -364);
+  if (range === '3m') return addDays(today, -89);
+  return addDays(today, -29);
+}
+
+// ---------- 今月のまとめ ----------
+export function monthSummary(state, month) {
+  let income = 0;
+  let expense = 0;
+  const byCat = new Map();
+  for (const tx of state.transactions) {
+    if (monthOf(tx.date) !== month) continue;
+    if (tx.type === 'income') income += tx.amount;
+    if (tx.type === 'expense') {
+      expense += tx.amount;
+      const key = tx.categoryId ?? null;
+      byCat.set(key, (byCat.get(key) || 0) + tx.amount);
+    }
+  }
+  const byCategory = [...byCat.entries()]
+    .map(([categoryId, total]) => ({
+      categoryId,
+      name: state.categories.find((c) => c.id === categoryId)?.name ?? '未分類',
+      total,
+    }))
+    .sort((a, b) => b.total - a.total);
+  return { income, expense, byCategory };
+}
+
+// ---------- バックアップ読み込みの確認 ----------
+export function validateState(s) {
+  if (!s || typeof s !== 'object') return '中身が読み取れません';
+  for (const key of ['accounts', 'categories', 'transactions', 'cards', 'recurring', 'payments']) {
+    if (!Array.isArray(s[key])) return `「${key}」がありません`;
+  }
+  for (const tx of s.transactions) {
+    if (typeof tx.amount !== 'number' || !Number.isInteger(tx.amount)) return '金額が正しくない記録があります';
+    if (typeof tx.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(tx.date)) return '日付が正しくない記録があります';
+  }
+  return null;
+}
