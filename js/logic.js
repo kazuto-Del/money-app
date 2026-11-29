@@ -555,6 +555,69 @@ export function budgetCrossing(state, categoryId, before, after) {
   return null;
 }
 
+// ---------- 履歴の検索 ----------
+// 全角・半角、大文字・小文字の違いを無視して比べる
+export function normalizeForSearch(s) {
+  return String(s ?? '').normalize('NFKC').toLowerCase().replace(/[,\s¥円]/g, '');
+}
+
+export function periodRange(period, today) {
+  const thisMonth = monthOf(today);
+  switch (period) {
+    case 'thisMonth':
+      return [`${thisMonth}-01`, today];
+    case 'lastMonth': {
+      const m = addMonths(thisMonth, -1);
+      return [`${m}-01`, `${m}-${String(daysInMonth(m)).padStart(2, '0')}`];
+    }
+    case '3m':
+      return [`${addMonths(thisMonth, -2)}-01`, today];
+    case 'thisYear':
+      return [`${today.slice(0, 4)}-01-01`, today];
+    default:
+      return [null, null];
+  }
+}
+
+const TYPE_GROUP = { initial: 'adjust', adjust: 'adjust' };
+
+// filters: { q, period, categoryId, accountId（'card:ID' ならカード）, type }
+// 返り値: { items（新しい順）, count, expense（支出＋カード払いの合計）, income }
+export function searchTransactions(state, filters, today) {
+  const words = normalizeForSearch(filters.q || '').length
+    ? String(filters.q).normalize('NFKC').toLowerCase().split(/\s+/).map(normalizeForSearch).filter(Boolean)
+    : [];
+  const [from, to] = periodRange(filters.period, today);
+  const catName = (id) => state.categories.find((c) => c.id === id)?.name ?? '';
+  const accName = (id) => state.accounts.find((a) => a.id === id)?.name ?? '';
+  const cardName = (id) => state.cards.find((c) => c.id === id)?.name ?? '';
+  const items = state.transactions.filter((tx) => {
+    if (from && (tx.date < from || tx.date > to)) return false;
+    if (filters.categoryId && tx.categoryId !== filters.categoryId) return false;
+    if (filters.type && (TYPE_GROUP[tx.type] ?? tx.type) !== filters.type) return false;
+    if (filters.accountId) {
+      if (filters.accountId.startsWith('card:')) {
+        if (tx.cardId !== filters.accountId.slice(5)) return false;
+      } else if (tx.accountId !== filters.accountId && tx.toAccountId !== filters.accountId) return false;
+    }
+    if (words.length) {
+      const hay = normalizeForSearch(
+        [tx.memo, catName(tx.categoryId), accName(tx.accountId), accName(tx.toAccountId), cardName(tx.cardId), String(tx.amount)].join('|')
+      );
+      if (!words.every((w) => hay.includes(w))) return false;
+    }
+    return true;
+  });
+  items.sort((a, b) => b.date.localeCompare(a.date));
+  let expense = 0;
+  let income = 0;
+  for (const tx of items) {
+    if (tx.type === 'expense' || tx.type === 'card') expense += tx.amount;
+    if (tx.type === 'income') income += tx.amount;
+  }
+  return { items, count: items.length, expense, income };
+}
+
 // ---------- バックアップ読み込みの確認 ----------
 export function validateState(s) {
   if (!s || typeof s !== 'object') return '中身が読み取れません';

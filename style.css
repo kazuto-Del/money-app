@@ -287,6 +287,22 @@ body {
 .stats small { display: block; color: var(--muted); font-size: 12px; }
 .stats b { font-variant-numeric: tabular-nums; font-size: 15px; }
 
+/* ---- 履歴の検索 ---- */
+.search-bar { display: flex; gap: 8px; margin-bottom: 8px; }
+.search-bar input {
+  flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 9px 12px; min-height: 42px;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.search-bar .btn.on { border-color: var(--primary); color: var(--primary); font-weight: 700; }
+.filters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+.filters select {
+  font: inherit; font-size: 16px; padding: 8px 10px; min-height: 42px; min-width: 0; width: 100%;
+  border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text);
+}
+.filters .btn { grid-column: 1 / -1; }
+.search-summary { display: flex; flex-direction: column; gap: 8px; }
+.search-summary .stats { grid-template-columns: 1fr 1fr; }
+
 /* ---- 給料日まで ---- */
 .payday { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); }
 .payday b { font-size: 20px; font-variant-numeric: tabular-nums; margin-right: 6px; }

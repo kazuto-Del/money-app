@@ -17,6 +17,8 @@ const ui = {
   route: 'home',
   chartRange: '1m',
   historyMonth: L.monthOf(L.todayStr()),
+  search: { q: '', period: 'all', categoryId: '', accountId: '', type: '' },
+  filtersOpen: false,
   summaryMonth: L.monthOf(L.todayStr()),
 };
 
@@ -882,30 +884,87 @@ function txRow(tx) {
   </li>`;
 }
 
-function renderHistory() {
-  const m = ui.historyMonth;
-  const txs = state.transactions
-    .filter((t) => L.monthOf(t.date) === m)
-    .sort((a, b) => b.date.localeCompare(a.date));
+// 日付ごとにまとめて並べる（今年でなければ年も出す）
+function txGroups(txs) {
   const groups = new Map();
   for (const t of txs) {
     if (!groups.has(t.date)) groups.set(t.date, []);
     groups.get(t.date).push(t);
   }
+  const thisYear = today().slice(0, 4);
+  return [...groups.entries()]
+    .map(
+      ([d, list]) =>
+        `<div class="date-head">${d.slice(0, 4) === thisYear ? '' : `${d.slice(0, 4)}年`}${fmtDate(d)}</div><div class="card" style="padding:4px 16px"><ul class="list">${list.map(txRow).join('')}</ul></div>`
+    )
+    .join('');
+}
+
+const PERIODS = [['all', '全期間'], ['thisMonth', '今月'], ['lastMonth', '先月'], ['3m', '3か月'], ['thisYear', '今年']];
+const TYPES = [['', '全種類'], ['expense', '支出'], ['card', 'カード払い'], ['income', '入金'], ['transfer', '振替'], ['adjust', '残高・修正']];
+const searchActive = () => {
+  const f = ui.search;
+  return !!(f.q.trim() || f.period !== 'all' || f.categoryId || f.accountId || f.type);
+};
+
+function renderSearchResults() {
+  if (!searchActive()) {
+    const m = ui.historyMonth;
+    const txs = state.transactions.filter((t) => L.monthOf(t.date) === m).sort((a, b) => b.date.localeCompare(a.date));
+    return `
+      <div class="month-nav">
+        <button class="btn small" data-month="history:-1">‹ 前の月</button>
+        <b>${fmtMonth(m)}</b>
+        <button class="btn small" data-month="history:1">次の月 ›</button>
+      </div>
+      ${txs.length ? txGroups(txs) : '<div class="card empty">この月の記録はありません</div>'}`;
+  }
+  const r = L.searchTransactions(state, ui.search, today());
   return `
-    <div class="month-nav">
-      <button class="btn small" data-month="history:-1">‹ 前の月</button>
-      <b>${fmtMonth(m)}</b>
-      <button class="btn small" data-month="history:1">次の月 ›</button>
+    <div class="card search-summary">
+      <div><b>${r.count}件</b> 見つかりました</div>
+      <div class="stats">
+        <div><small>支出</small><b class="amt minus">${L.fmtYen(r.expense)}</b></div>
+        <div><small>入金</small><b class="amt plus">${L.fmtYen(r.income)}</b></div>
+      </div>
+      <small class="hint" style="color:var(--muted)">支出の合計にはカード払いも含みます</small>
     </div>
-    ${
-      groups.size
-        ? [...groups.entries()]
-            .map(([d, list]) => `<div class="date-head">${fmtDate(d)}</div><div class="card" style="padding:4px 16px"><ul class="list">${list.map(txRow).join('')}</ul></div>`)
-            .join('')
-        : '<div class="card empty">この月の記録はありません</div>'
-    }
+    ${r.count ? txGroups(r.items.slice(0, 300)) : '<div class="card empty">条件に合う記録はありません</div>'}
+    ${r.count > 300 ? '<div class="empty">最初の300件だけ表示しています。条件をしぼってください</div>' : ''}`;
+}
+
+function renderHistory() {
+  const f = ui.search;
+  const opt = (list, sel) => list.map(([v, l]) => `<option value="${v}" ${v === sel ? 'selected' : ''}>${esc(l)}</option>`).join('');
+  const filterCount = [f.period !== 'all', f.categoryId, f.accountId, f.type].filter(Boolean).length;
+  return `
+    <div class="search-bar">
+      <input type="search" data-search-q placeholder="メモ・カテゴリ・金額で探す" value="${esc(f.q)}" enterkeyhint="search" autocomplete="off">
+      <button class="btn small ${filterCount ? 'on' : ''}" data-act="toggle-filters">絞り込み${filterCount ? `（${filterCount}）` : ''}</button>
+    </div>
+    <div class="filters ${ui.filtersOpen ? '' : 'hidden'}">
+      <select data-filter="period" aria-label="期間">${opt(PERIODS, f.period)}</select>
+      <select data-filter="categoryId" aria-label="カテゴリ">
+        <option value="">全カテゴリ</option>
+        <optgroup label="支出">${state.categories.filter((c) => c.kind === 'expense').map((c) => `<option value="${c.id}" ${c.id === f.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</optgroup>
+        <optgroup label="入金">${state.categories.filter((c) => c.kind === 'income').map((c) => `<option value="${c.id}" ${c.id === f.categoryId ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</optgroup>
+      </select>
+      <select data-filter="accountId" aria-label="口座・カード">
+        <option value="">全口座・カード</option>
+        ${sortedAccounts().map((a) => `<option value="${a.id}" ${a.id === f.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+        ${state.cards.map((c) => `<option value="card:${c.id}" ${'card:' + c.id === f.accountId ? 'selected' : ''}>💳 ${esc(c.name)}</option>`).join('')}
+      </select>
+      <select data-filter="type" aria-label="種類">${opt(TYPES, f.type)}</select>
+      ${searchActive() ? '<button class="btn small ghost" data-act="clear-search">条件をクリア</button>' : ''}
+    </div>
+    <div id="history-results">${renderSearchResults()}</div>
   `;
+}
+
+// 検索欄に入力中は、結果の部分だけ描き直す（入力欄のカーソルが消えないように）
+function updateSearchResults() {
+  const box = $('#history-results');
+  if (box) box.innerHTML = renderSearchResults();
 }
 
 // ---------- 予算の表示 ----------
@@ -1105,7 +1164,7 @@ function renderSettings() {
       <small class="hint" style="display:block;margin-top:8px;color:var(--muted)">新しいiPhoneでは、「バックアップを読み込む」→ iCloud Drive の保存したファイルを選ぶと元に戻せます。</small>
     </section>
 
-    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v7</p>
+    <p style="color:var(--muted);font-size:12px;text-align:center">財産ノート v8</p>
   `;
 }
 
@@ -1194,6 +1253,14 @@ function bindEvents() {
       ({
         'add-account': () => openAccountModal(),
         receipt: () => startReceipt(),
+        'toggle-filters': () => {
+          ui.filtersOpen = !ui.filtersOpen;
+          render();
+        },
+        'clear-search': () => {
+          ui.search = { q: '', period: 'all', categoryId: '', accountId: '', type: '' };
+          render();
+        },
         'add-bill': () => openCardBillModal(),
         'add-payment': () => openPaymentModal(),
         'add-card': () => openCardModal(),
@@ -1233,6 +1300,17 @@ function bindEvents() {
     if (e.target.matches('[data-import]') && e.target.files[0]) {
       importBackup(e.target.files[0]);
       e.target.value = '';
+    }
+    if (e.target.matches('[data-filter]')) {
+      ui.search[e.target.dataset.filter] = e.target.value;
+      render(); // 絞り込みのボタンの数字も変えるため全体を描き直す
+    }
+  });
+
+  $('#view').addEventListener('input', (e) => {
+    if (e.target.matches('[data-search-q]')) {
+      ui.search.q = e.target.value;
+      updateSearchResults();
     }
   });
 

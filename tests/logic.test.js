@@ -228,6 +228,60 @@ test('バックアップの確認', () => {
   eq(typeof L.validateState({ accounts: [] }), 'string');
 });
 
+// ---------- 履歴の検索 ----------
+function searchSetup() {
+  const s = setup();
+  s.cards.push({ id: 'c1', name: '楽天カード', accountId: 'bank', dueDay: 27, closingDay: 31, payOffset: 1 });
+  const food = L.findCategoryByName(s, '食費').id;
+  const fun = L.findCategoryByName(s, '娯楽').id;
+  s.transactions.push(
+    { id: 'a', type: 'expense', amount: 680, accountId: 'cash', date: '2026-10-03', categoryId: food, memo: 'セブンイレブン' },
+    { id: 'b', type: 'expense', amount: 1280, accountId: 'bank', date: '2026-10-20', categoryId: food, memo: 'ｾﾌﾞﾝ 弁当' },
+    { id: 'c', type: 'expense', amount: 3000, accountId: 'bank', date: '2026-11-05', categoryId: fun, memo: '映画' },
+    { id: 'd', type: 'income', amount: 230000, accountId: 'bank', date: '2026-11-25', categoryId: L.findCategoryByName(s, '給料').id, memo: '給料' },
+    { id: 'e', type: 'transfer', amount: 10000, accountId: 'bank', toAccountId: 'cash', date: '2026-11-26', memo: '' }
+  );
+  L.addCardPurchase(s, { cardId: 'c1', amount: 2500, date: '2026-11-10', memo: 'セブン', categoryId: food }, '2026-11-10', id);
+  return { s, food, fun };
+}
+
+test('検索：メモで探す（全角・半角カナの違いは無視）と合計', () => {
+  const { s } = searchSetup();
+  const r = L.searchTransactions(s, { q: 'セブン' }, '2026-11-29');
+  eq(r.items.map((t) => t.amount), [2500, 1280, 680], '新しい順、ｾﾌﾞﾝ も見つかる');
+  eq([r.count, r.expense, r.income], [3, 4460, 0], 'カード払いも支出の合計に入る');
+});
+
+test('検索：先月だけ、カテゴリだけで絞り込む', () => {
+  const { s, food, fun } = searchSetup();
+  eq(L.searchTransactions(s, { q: 'セブン', period: 'lastMonth' }, '2026-11-29').expense, 1960);
+  eq(L.searchTransactions(s, { categoryId: fun }, '2026-11-29').items.map((t) => t.memo), ['映画']);
+  eq(L.searchTransactions(s, { categoryId: food, period: 'thisMonth' }, '2026-11-29').count, 1);
+});
+
+test('検索：口座・カード・種類で絞り込む', () => {
+  const { s } = searchSetup();
+  eq(L.searchTransactions(s, { accountId: 'cash' }, '2026-11-29').items.map((t) => t.id), ['e', 'i2', 'a'], '振替先と最初の残高（11/1）も含む');
+  eq(L.searchTransactions(s, { accountId: 'card:c1' }, '2026-11-29').items.map((t) => t.amount), [2500]);
+  eq(L.searchTransactions(s, { type: 'income' }, '2026-11-29').income, 230000);
+  eq(L.searchTransactions(s, { type: 'adjust' }, '2026-11-29').count, 2, '最初の残高も「その他」に入る');
+});
+
+test('検索：金額・カテゴリ名・口座名でも見つかる。複数の言葉はすべて含むもの', () => {
+  const { s } = searchSetup();
+  eq(L.searchTransactions(s, { q: '1,280' }, '2026-11-29').items.map((t) => t.id), ['b']);
+  eq(L.searchTransactions(s, { q: '娯楽' }, '2026-11-29').items.map((t) => t.id), ['c']);
+  eq(L.searchTransactions(s, { q: 'セブン 弁当' }, '2026-11-29').items.map((t) => t.id), ['b']);
+  eq(L.searchTransactions(s, { q: 'A銀行 映画' }, '2026-11-29').count, 1);
+});
+
+test('期間の範囲', () => {
+  eq(L.periodRange('lastMonth', '2027-01-15'), ['2026-12-01', '2026-12-31']);
+  eq(L.periodRange('3m', '2026-11-29'), ['2026-09-01', '2026-11-29']);
+  eq(L.periodRange('thisYear', '2026-11-29'), ['2026-01-01', '2026-11-29']);
+  eq(L.periodRange('all', '2026-11-29'), [null, null]);
+});
+
 // ---------- 入金予定 ----------
 function salaryRule(s, extra = {}) {
   return { id: 'in1', name: '給料', amount: 250000, accountId: 'bank', day: 25, categoryId: L.findCategoryByName(s, '給料').id, startMonth: '2026-11', active: true, generated: [], createdOn: '2026-11-01', ...extra };
